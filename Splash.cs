@@ -1,8 +1,10 @@
 ﻿using System;
+using System.IO;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.Reflection;
 using System.Windows.Forms;
+using MissionPlanner.Utilities;
 
 namespace MissionPlanner
 {
@@ -12,18 +14,16 @@ namespace MissionPlanner
         {
             InitializeComponent();
 
-            string strVersion = typeof(Splash).GetType().Assembly.GetName().Version.ToString();
+            string strVersion = File.Exists("version.txt")
+                ? File.ReadAllText("version.txt").Trim()
+                : Assembly.GetExecutingAssembly().GetName().Version.ToString();
 
-            TXT_version.Text = "Version: " + Application.ProductVersion; // +" Build " + strVersion;
+            TXT_version.Text = "Version: Titan " + strVersion;
+
+            // Use theme color for bottom line instead of hardcoded green
+            label1.ForeColor = ThemeManager.BannerColor2;
 
             Console.WriteLine(strVersion);
-
-            if (Program.Logo != null)
-            {
-                pictureBox1.BackgroundImage = MissionPlanner.Properties.Resources.bgdark;
-                pictureBox1.Image = Program.Logo;
-                pictureBox1.Visible = true;
-            }
 
             Console.WriteLine("Splash .ctor");
         }

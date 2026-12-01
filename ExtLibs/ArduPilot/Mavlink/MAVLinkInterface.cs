@@ -191,6 +191,16 @@ namespace MissionPlanner
             }
         }
 
+        /// <summary>
+        /// Raised when a parameter write has been confirmed by the vehicle.
+        /// </summary>
+        public static event Action<string> ParamWritten;
+
+        /// <summary>
+        /// When a reboot/shutdown command was last sent to any vehicle (UTC), so reconnecting can hold off.
+        /// </summary>
+        public static DateTime LastRebootSent { get; private set; } = DateTime.MinValue;
+
         public event EventHandler MavChanged
         {
             add
@@ -1756,6 +1766,18 @@ Mission Planner waits for 2 valid heartbeat packets before connecting
 
                     lastparamset = DateTime.UtcNow;
 
+                    complete = true;
+
+                    // a throwing listener must not turn a confirmed write into a timeout
+                    try
+                    {
+                        ParamWritten?.Invoke(paramname);
+                    }
+                    catch (Exception ex)
+                    {
+                        log.Error(ex);
+                    }
+
                     // check if enabeling this param has added subparams, queue on gui thread
                     if (currentparamcount < par.param_count)
                     {
@@ -1767,8 +1789,6 @@ Mission Planner waits for 2 valid heartbeat packets before connecting
                         });
                         */
                     }
-
-                    complete = true;
                 }
 
                 return true;
@@ -1782,6 +1802,9 @@ Mission Planner waits for 2 valid heartbeat packets before connecting
                     compid);
 
                 DateTime start = DateTime.Now;
+                // ArduPilot answers once the value is saved, which its IO thread can delay by several seconds,
+                // so keep listening after the last retry instead of failing a write that went through
+                DateTime giveup = start.AddSeconds(10);
                 int retrys = 3;
                 while (true)
                 {
@@ -1799,7 +1822,8 @@ Mission Planner waits for 2 valid heartbeat packets before connecting
                             continue;
                         }
 
-                        throw new TimeoutException("Timeout on read - setParam " + paramname);
+                        if (DateTime.Now > giveup)
+                            throw new TimeoutException("Timeout on read - setParam " + paramname);
                     }
 
                     await readPacketAsync().ConfigureAwait(false);
@@ -1828,6 +1852,15 @@ Mission Planner waits for 2 valid heartbeat packets before connecting
 
             frmProgressReporter.Dispose();
 
+            _ParamListChanged?.Invoke(this, null);
+        }
+
+        /// <summary>
+        /// Raises ParamListChanged for a parameter list loaded without getParamList (the background MAVFTP load,
+        /// cached params). Call on the UI thread, where Open and getParamList raise it.
+        /// </summary>
+        public void OnParamListChanged()
+        {
             _ParamListChanged?.Invoke(this, null);
         }
 
@@ -2134,9 +2167,28 @@ Mission Planner waits for 2 valid heartbeat packets before connecting
             generatePacket((byte)MAVLINK_MSG_ID.PARAM_REQUEST_LIST, req, sysid, compid);
 
             short tenbytenindex = 0;
+            DateTime overallTimeout = DateTime.Now.AddMinutes(5); // 5 minute overall timeout
 
             do
             {
+                // Check overall timeout to prevent infinite loop
+                if (DateTime.Now > overallTimeout)
+                {
+                    log.Warn("getParamListAsync: Overall timeout reached after 5 minutes");
+                    if (frmProgressReporter != null)
+                        frmProgressReporter.doWorkArgs.ErrorMessage = "Timeout getting parameters";
+                    UnSubscribeToPacketType(sub1);
+                    UnSubscribeToPacketType(sub2);
+                    // Return what we have so far
+                    if (newparamlist.Count > 0)
+                    {
+                        MAVlist[sysid, compid].param.Clear();
+                        MAVlist[sysid, compid].param.TotalReported = param_total;
+                        MAVlist[sysid, compid].param.AddRange(newparamlist);
+                    }
+                    return MAVlist[sysid, compid].param;
+                }
+
                 if (frmProgressReporter != null && frmProgressReporter.doWorkArgs.CancelRequested)
                 {
                     frmProgressReporter.doWorkArgs.CancelAcknowledged = true;
@@ -2245,7 +2297,7 @@ Mission Planner waits for 2 valid heartbeat packets before connecting
                     }
                 }
 
-                await readPacketAsync();
+                await readPacketAsync().ConfigureAwait(false);
 
                 if (logreadmode && logplaybackfile.BaseStream.Position >= logplaybackfile.BaseStream.Length)
                 {
@@ -2794,6 +2846,7 @@ Mission Planner waits for 2 valid heartbeat packets before connecting
             }
             else if (actionid == MAV_CMD.PREFLIGHT_REBOOT_SHUTDOWN)
             {
+                LastRebootSent = DateTime.UtcNow;
                 generatePacket((byte) MAVLINK_MSG_ID.COMMAND_LONG, req, sysid, compid);
                 giveComport = false;
                 return true;
@@ -5287,25 +5340,26 @@ Mission Planner waits for 2 valid heartbeat packets before connecting
                     // adsb packets are forwarded and can be from any sysid/compid
                     if (msgid == (byte)MAVLINK_MSG_ID.ADSB_VEHICLE)
                     {
-                        var adsb = message.ToStructure<mavlink_adsb_vehicle_t>();
+                        var adsbMessage = message.ToStructure<mavlink_adsb_vehicle_t>();
 
-                        var id = adsb.ICAO_address.ToString("X5");
+                        var id = adsbMessage.ICAO_address.ToString("X5");
 
                         if (_UpdateADSBPlanePosition != null)
                             _UpdateADSBPlanePosition(this, new adsb.PointLatLngAltHdg(
-                                    adsb.lat / 1e7,
-                                    adsb.lon / 1e7,
-                                    adsb.altitude / 1000,
-                                    adsb.heading * 0.01f,
-                                    adsb.hor_velocity,
+                                    adsbMessage.lat / 1e7,
+                                    adsbMessage.lon / 1e7,
+                                    adsbMessage.altitude / 1000,
+                                    adsbMessage.heading * 0.01f,
+                                    adsbMessage.hor_velocity,
                                     id,
                                     DateTime.Now
                             )
                             {
-                                CallSign = Encoding.UTF8.GetString(adsb.callsign),
-                                Squawk = adsb.squawk,
-                                Raw = adsb,
-                                VerticalSpeed = adsb.ver_velocity,
+                                CallSign = Encoding.UTF8.GetString(adsbMessage.callsign),
+                                Squawk = adsbMessage.squawk,
+                                Raw = adsbMessage,
+                                VerticalSpeed = adsbMessage.ver_velocity,
+                                Category = adsb.GetEmitterCategoryShort((ADSB_EMITTER_TYPE)adsbMessage.emitter_type),
                             }
                             );
                     }
@@ -5481,16 +5535,24 @@ Mission Planner waits for 2 valid heartbeat packets before connecting
         {
             log.Info(DateTime.Now + " " + sev + " " + logdata);
 
-            MAVlist[sysid, compid].cs.messages.Add((DateTime.Now, logdata));
+            // The Messages tab copies these lists on the UI thread; it locks them the same way.
+            var messages = MAVlist[sysid, compid].cs.messages;
+            lock (messages)
+            {
+                messages.Add((DateTime.Now, logdata, sev));
 
-            // cap list at 1000 element
-            while (MAVlist[sysid, compid].cs.messages.Count > 1000)
-                MAVlist[sysid, compid].cs.messages.RemoveAt(0);
+                // cap list at 1000 element
+                while (messages.Count > 1000)
+                    messages.RemoveAt(0);
+            }
 
             // gymbals etc are a child/slave to the main sysid, this displays the children messages under the current displayed vehicle
             if (sysid == sysidcurrent && compid != compidcurrent)
-                MAVlist[sysidcurrent, compidcurrent].cs.messages
-                    .Add((DateTime.Now, compid + " : " + logdata));
+            {
+                var currentMessages = MAVlist[sysidcurrent, compidcurrent].cs.messages;
+                lock (currentMessages)
+                    currentMessages.Add((DateTime.Now, compid + " : " + logdata, sev));
+            }
 
             bool printit = false;
 

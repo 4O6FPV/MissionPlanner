@@ -32,6 +32,7 @@ using Architecture = System.Runtime.InteropServices.Architecture;
 using Trace = System.Diagnostics.Trace;
 using System.Threading.Tasks;
 using GMap.NET.Core.GMap.NET.Projections;
+using Microsoft.Win32;
 
 namespace MissionPlanner
 {
@@ -73,6 +74,10 @@ namespace MissionPlanner
         public static string[] names = new string[] {"VVVVZ"};
         public static bool MONO = false;
 
+        // Hint to GPU switchers (Optimus/PowerXpress) to prefer the discrete GPU.
+        public static readonly int NvOptimusEnablement = 0x00000001;
+        public static readonly int AmdPowerXpressRequestHighPerformance = 0x00000001;
+
         static Program()
         {
             AppDomain.CurrentDomain.AssemblyLoad += CurrentDomain_AssemblyLoad;
@@ -84,6 +89,33 @@ namespace MissionPlanner
             AppDomain.CurrentDomain.FirstChanceException += CurrentDomain_FirstChanceException;
 
             //AppDomain.CurrentDomain.AssemblyResolve += Resolver;
+        }
+
+        private static void EnsureHighPerformanceGpuPreference()
+        {
+            try
+            {
+                if (Environment.OSVersion.Platform != PlatformID.Win32NT)
+                    return;
+
+                var exePath = Application.ExecutablePath;
+                const string keyPath = @"Software\\Microsoft\\DirectX\\UserGpuPreferences";
+                const string highPerf = "GpuPreference=2;";
+
+                using (var key = Registry.CurrentUser.CreateSubKey(keyPath))
+                {
+                    var current = key?.GetValue(exePath) as string;
+                    if (current == null || !current.Contains("GpuPreference=2"))
+                    {
+                        key?.SetValue(exePath, highPerf, RegistryValueKind.String);
+                        log.Info("GPU preference set to High performance for this executable.");
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                log.Warn("Unable to set GPU preference: " + ex.Message);
+            }
         }
 
         /// <summary>
@@ -121,6 +153,25 @@ namespace MissionPlanner
             return string.Concat(filename.Split(Path.GetInvalidFileNameChars()));
         }
 
+        private static void HandleTDEditionUpgrade()
+        {
+            // Check for Titan Dynamics edition - if not set, this is a new install or upgrade from original Mission Planner
+            if (Settings.Instance["td_edition"] == null)
+            {
+                // Set Titan Dynamics default theme
+                Settings.Instance["theme"] = "titandynamics.mpsystheme";
+
+                // Show tabs by default
+                Settings.Instance["displayParamsTab"] = "true";
+                Settings.Instance["displayVideoTab"] = "true";
+                Settings.Instance["displayTuningTab"] = "true";
+                Settings.Instance["displayInspectorTab"] = "true";
+
+                Settings.Instance["td_edition"] = "true";
+                Settings.Instance.Save();
+            }
+        }
+
         [MethodImpl(MethodImplOptions.NoInlining)]
         public static void Start(string[] args)
         {
@@ -131,6 +182,9 @@ namespace MissionPlanner
             // Encoding.GetEncoding(0), because SharpZipLib caches the system default code page.
             Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
 #endif
+            // before anything reads Settings: bring settings over from the previous data folder
+            DataFolderMigration.CopySettings();
+            HandleTDEditionUpgrade();
             Program.args = args;
             Console.WriteLine(
                 "If your error is about Microsoft.DirectX.DirectInput, please install the latest directx redist from here http://www.microsoft.com/en-us/download/details.aspx?id=35 \n\n");
@@ -159,6 +213,8 @@ namespace MissionPlanner
 
             Directory.SetCurrentDirectory(Settings.GetRunningDirectory());
 
+            EnsureHighPerformanceGpuPreference();
+
             var listener = new TextWriterTraceListener(
                 Settings.GetDataDirectory() + Path.DirectorySeparatorChar + "trace.log",
                 "defaulttrace");
@@ -170,6 +226,7 @@ namespace MissionPlanner
 
             System.Windows.Forms.Application.EnableVisualStyles();
             XmlConfigurator.Configure(LogManager.GetRepository(Assembly.GetCallingAssembly()));
+            DataFolderMigration.StartBackgroundCopy();
             if (Environment.OSVersion.Platform == PlatformID.Unix)
             {
                 var repository = LogManager.GetRepository() as Hierarchy;
@@ -211,7 +268,7 @@ namespace MissionPlanner
                 return;
             }
 
-            name = "Mission Planner";
+            name = "TitanPlanner";
 
             try
             {
@@ -242,9 +299,6 @@ namespace MissionPlanner
                 IconFile = MissionPlanner.Properties.Resources.mpdesktop.ToBitmap();
             }
 
-            if (File.Exists(Settings.GetRunningDirectory() + "splashbg.png")) // 600*375
-                SplashBG = new Bitmap(Settings.GetRunningDirectory() + "splashbg.png");
-
             try
             {
                 if (!MainV2.Android)
@@ -274,21 +328,27 @@ namespace MissionPlanner
                 log.Error(ex);
             }
 
-            Splash = new MissionPlanner.Splash();
-            if (SplashBG != null)
-            {
-                Splash.BackgroundImage = SplashBG;
-                Splash.pictureBox1.Visible = false;
-            }
+            // Initialize theme before Splash so it can use theme colors
+            ThemeManager.thmColor = new ThemeColorTable();
+            ThemeManager.thmColor.InitColors();
+            ThemeManager.thmColor.SetTheme();
 
-            Console.WriteLine("IconFile");
-            if (IconFile != null)
-                Splash.Icon = Icon.FromHandle(((Bitmap) IconFile).GetHicon());
+            // Load user's preferred theme
+            if (Settings.Instance["theme"] == null)
+            {
+                if (File.Exists(Settings.GetRunningDirectory() + "custom.mpsystheme"))
+                    Settings.Instance["theme"] = "custom.mpsystheme";
+                else
+                    Settings.Instance["theme"] = "titandynamics.mpsystheme";
+            }
+            ThemeManager.LoadTheme(Settings.Instance["theme"]);
+
+            Splash = new MissionPlanner.Splash();
 
             string strVersion = File.Exists("version.txt")
                 ? File.ReadAllText("version.txt")
                 : System.Reflection.Assembly.GetExecutingAssembly().GetName().Version.ToString();
-            Splash.Text = name + " " + Application.ProductVersion + " build " + strVersion;
+            Splash.Text = name + " " + strVersion;
             Console.WriteLine("Splash.Show()");
             Splash.Show();
 
@@ -487,6 +547,10 @@ namespace MissionPlanner
             try
             {
                 Thread.CurrentThread.Name = "Base Thread";
+#if !LIB
+                // the mouse wheel scrolls past closed dropdowns instead of changing them
+                Application.AddMessageFilter(new ComboBoxWheelFilter(passToParent: !MONO));
+#endif
                 Console.WriteLine("Application.Run(new MainV2())");
                 Application.Run(new MainV2());
             }
@@ -801,10 +865,13 @@ namespace MissionPlanner
 
             log.Info("Th Name " + Thread?.Name);
 
+            // Copy puts the error and the build on the clipboard, for the user to paste into a report
             var dr =
-                CustomMessageBox.Show("An error has occurred\n" + ex.ToString() + "\n\nReport this Error???",
-                    "Send Error", MessageBoxButtons.YesNo);
-            if ((int) DialogResult.Yes == dr)
+                MsgBox.CustomMessageBox.ShowWithCopy("An error has occurred\n" + ex.ToString() + "\n\nReport this Error???",
+                    "Send Error", MessageBoxButtons.YesNo,
+                    Application.ProductName + " " + Application.ProductVersion + " (" + Environment.OSVersion.VersionString +
+                    ")" + Environment.NewLine + ex);
+            if (DialogResult.Yes == dr)
             {
                 try
                 {

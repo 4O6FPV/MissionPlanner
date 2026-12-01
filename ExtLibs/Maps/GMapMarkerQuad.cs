@@ -34,7 +34,7 @@ namespace MissionPlanner.Maps
             set
             {
                 _greenpen = value;
-                _transparent_greenpen = new Pen(Color.FromArgb(100, _greenpen.Color), _greenpen.Width);
+                _transparent_greenpen = new Pen(Color.FromArgb(InactiveAlpha, _greenpen.Color), _greenpen.Width);
             }
         }
         static Pen bluepen
@@ -42,7 +42,7 @@ namespace MissionPlanner.Maps
             set
             {
                 _bluepen = value;
-                _transparent_bluepen = new Pen(Color.FromArgb(100, _bluepen.Color), _bluepen.Width);
+                _transparent_bluepen = new Pen(Color.FromArgb(InactiveAlpha, _bluepen.Color), _bluepen.Width);
             }
         }
         static SolidBrush greenbrush
@@ -50,7 +50,7 @@ namespace MissionPlanner.Maps
             set
             {
                 _greenbrush = value;
-                _transparent_greenbrush = new SolidBrush(Color.FromArgb(100, _greenbrush.Color));
+                _transparent_greenbrush = new SolidBrush(Color.FromArgb(InactiveAlpha, _greenbrush.Color));
             }
         }
 
@@ -59,7 +59,7 @@ namespace MissionPlanner.Maps
             set
             {
                 _textbrush = value;
-                _transparent_textbrush = new SolidBrush(Color.FromArgb(100, _textbrush.Color));
+                _transparent_textbrush = new SolidBrush(Color.FromArgb(InactiveAlpha, _textbrush.Color));
             }
         }
 
@@ -163,31 +163,18 @@ namespace MissionPlanner.Maps
             {
             }
 
-            //g.DrawImageUnscaled(icon, icon.Width / -2 + 2, icon.Height / -2);
-
+            if (IsTransparent)
             {
-                g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-
-                g.RotateTransform(framerotation);
-
-                //motors
-                g.DrawArc(thisgreenpen, 35f - 10 + Offset.X, 12f - 10 + Offset.Y, 20, 20, 0, 360);
-                g.DrawArc(thisgreenpen, 35f - 10 + Offset.X, 57f - 10 + Offset.Y, 20, 20, 0, 360);
-                g.DrawArc(thisgreenpen, 57f - 10 + Offset.X, 35f - 10 + Offset.Y, 20, 20, 0, 360);
-                g.DrawArc(thisgreenpen, 12f - 10 + Offset.X, 35f - 10 + Offset.Y, 20, 20, 0, 360);
-
-                g.DrawArc(thisgreenpen, 35f - 2.5f + Offset.X, 12f - 2.5f + Offset.Y, 5, 5, 0, 360);
-                g.DrawArc(thisgreenpen, 35f - 2.5f + Offset.X, 57f - 2.5f + Offset.Y, 5, 5, 0, 360);
-                g.DrawArc(thisgreenpen, 57f - 2.5f + Offset.X, 35f - 2.5f + Offset.Y, 5, 5, 0, 360);
-                g.DrawArc(thisgreenpen, 12f - 2.5f + Offset.X, 35f - 2.5f + Offset.Y, 5, 5, 0, 360);
-                                
-                g.DrawLine(thisbluepen, 35 + Offset.X, 12 + Offset.Y, 35 + Offset.X, 35 + Offset.Y);
-                g.DrawLine(thisgreenpen, 35 + Offset.X, 36 + Offset.Y, 35 + Offset.X, 57 + Offset.Y);
-                g.DrawLine(thisgreenpen, 57 + Offset.X, 35 + Offset.Y, 12 + Offset.X, 35 + Offset.Y);
-
-                g.FillRectangle(thisgreenbrush, 32 + Offset.X, 30 + Offset.Y, 5, 8);
-
-                g.RotateTransform(-framerotation);
+                var colorMatrix = new System.Drawing.Imaging.ColorMatrix();
+                colorMatrix.Matrix33 = InactiveOpacity;
+                var imageAttributes = new System.Drawing.Imaging.ImageAttributes();
+                imageAttributes.SetColorMatrix(colorMatrix);
+                g.DrawImage(icon, new Rectangle(icon.Width / -2, icon.Height / -2, icon.Width, icon.Height),
+                    0, 0, icon.Width, icon.Height, GraphicsUnit.Pixel, imageAttributes);
+            }
+            else
+            {
+                g.DrawImage(icon, icon.Width / -2, icon.Height / -2, icon.Width, icon.Height);
             }
 
             g.DrawString(Sysid.ToString(), new Font(FontFamily.GenericMonospace, 15, FontStyle.Bold), thistextbrush, -8, -8);

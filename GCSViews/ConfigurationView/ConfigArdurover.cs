@@ -10,6 +10,7 @@ using System.Windows.Forms;
 
 namespace MissionPlanner.GCSViews.ConfigurationView
 {
+    [KeyboardShortcutScope("Parameter pages", 3)]
     public partial class ConfigArdurover : MyUserControl, IActivate
     {
         // from http://stackoverflow.com/questions/2512781/winforms-big-paragraph-tooltip/2512895#2512895
@@ -88,40 +89,67 @@ namespace MissionPlanner.GCSViews.ConfigurationView
 
             changes.Clear();
 
-            // add tooltips to all controls
+            startup = false;
+
+            // Add tooltips asynchronously to prevent UI freeze
+            var firmwareStr = MainV2.comPort.MAV.cs.firmware.ToString();
+            var controlsToProcess = new System.Collections.Generic.List<(Control control, string paramName)>();
+
             foreach (Control control1 in Controls)
             {
                 foreach (Control control2 in control1.Controls)
                 {
-                    if (control2 is MavlinkNumericUpDown)
+                    if (control2 is MavlinkNumericUpDown nud)
                     {
-                        var ParamName = ((MavlinkNumericUpDown)control2).ParamName;
-                        toolTip1.SetToolTip(control2,
-                            ParameterMetaDataRepository.GetParameterMetaData(ParamName,
-                                ParameterMetaDataConstants.Description, MainV2.comPort.MAV.cs.firmware.ToString()));
+                        controlsToProcess.Add((control2, nud.ParamName));
                     }
-                    if (control2 is MavlinkComboBox)
+                    else if (control2 is MavlinkComboBox cmb)
                     {
-                        var ParamName = ((MavlinkComboBox)control2).ParamName;
-                        toolTip1.SetToolTip(control2,
-                            ParameterMetaDataRepository.GetParameterMetaData(ParamName,
-                                ParameterMetaDataConstants.Description, MainV2.comPort.MAV.cs.firmware.ToString()));
+                        controlsToProcess.Add((control2, cmb.ParamName));
                     }
                 }
             }
 
-            startup = false;
+            // Run tooltip generation on background thread
+            System.Threading.Tasks.Task.Run(() =>
+            {
+                var tooltipData = new System.Collections.Generic.List<(Control control, string tooltip)>();
+                foreach (var (control, paramName) in controlsToProcess)
+                {
+                    var description = ParameterMetaDataRepository.GetParameterMetaData(
+                        paramName, ParameterMetaDataConstants.Description, firmwareStr);
+                    tooltipData.Add((control, description));
+                }
+
+                // Apply tooltips on UI thread
+                try
+                {
+                    this.BeginInvoke((Action)(() =>
+                    {
+                        foreach (var (control, tooltip) in tooltipData)
+                        {
+                            try
+                            {
+                                toolTip1.SetToolTip(control, tooltip);
+                            }
+                            catch { }
+                        }
+                    }));
+                }
+                catch { }
+            });
         }
 
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
         {
-            if (keyData == (Keys.Control | Keys.S))
-            {
-                BUT_writePIDS_Click(null, null);
-                return true;
-            }
+            // the shortcuts are the [KeyboardShortcut] methods below
+            return KeyboardShortcuts.Handle(this, ref msg, keyData);
+        }
 
-            return false;
+        [KeyboardShortcut(Keys.Control | Keys.S, "Write the changed parameters")]
+        private void ShortcutWrite()
+        {
+            BUT_writePIDS_Click(null, null);
         }
 
         private static string AddNewLinesForTooltip(string text)

@@ -50,6 +50,7 @@ namespace MissionPlanner
 
         public static int KIndexstatic = -1;
         private float _airspeed;
+        private float _accel_air;
 
         private float _alt;
         private float _alt_error;
@@ -76,6 +77,13 @@ namespace MissionPlanner
 
         private DateTime _lastcurrent = DateTime.MinValue;
 
+        // For instantaneous mah/km and wh/km calculations
+        private DateTime _lastEfficiencyUpdate = DateTime.MinValue;
+        private double _lastEfficiencyMah = 0;
+        private double _lastEfficiencyWh = 0;
+        private float _lastEfficiencyDist = 0;
+        private double _instantMahperkm = 0;
+        private double _instantWhperkm = 0;
 
         private DateTime _lastcurrent2 = DateTime.MinValue;
         private float _localsnrdb;
@@ -100,6 +108,29 @@ namespace MissionPlanner
 
         // current firmware
         public Firmwares firmware = Firmwares.ArduCopter2;
+        /// <summary>Vehicle class derived from the current firmware type.</summary>
+        public VehicleClass vehicleClass
+        {
+            get
+            {
+                switch(firmware)
+                {
+                    case Firmwares.ArduPlane:
+                    case Firmwares.Ateryx:
+                        return VehicleClass.Plane;
+                    case Firmwares.ArduRover:
+                        return VehicleClass.Rover;
+                    case Firmwares.ArduCopter2:
+                    case Firmwares.ArduSub: // (most mission overlap with copter)
+                        return VehicleClass.Copter;
+                    case Firmwares.ArduTracker:
+                        return VehicleClass.Tracker;
+                    default:
+                        return VehicleClass.Unknown;
+                }
+            }
+        }
+
         private bool gotwind;
 
         // HIL
@@ -115,6 +146,8 @@ namespace MissionPlanner
         internal double imutime;
 
         private DateTime lastalt = DateTime.MinValue;
+        private DateTime lastairspeedupdate = DateTime.MinValue;
+        private float oldairspeed;
 
         public int lastautowp = -1;
 
@@ -263,18 +296,18 @@ namespace MissionPlanner
 
         // orientation - rads
         [DisplayFieldName("roll.Field")]
-        [DisplayText("Roll (deg)")]
+        [DisplayText("Roll (°)")]
         [GroupText("Attitude")]
         public float roll { get; set; }
 
         [GroupText("Attitude")]
         [DisplayFieldName("pitch.Field")]
-        [DisplayText("Pitch (deg)")]
+        [DisplayText("Pitch (°)")]
         public float pitch { get; set; }
 
         [GroupText("Attitude")]
         [DisplayFieldName("yaw.Field")]
-        [DisplayText("Yaw (deg)")]
+        [DisplayText("Heading (°)")]
         public float yaw
         {
             get => _yaw;
@@ -289,17 +322,17 @@ namespace MissionPlanner
 
         [GroupText("Attitude")]
         [DisplayFieldName("SSA.Field")]
-        [DisplayText("SSA (deg)")]
+        [DisplayText("SSA (°)")]
         public float SSA { get; set; }
 
         [GroupText("Attitude")]
         [DisplayFieldName("AOA.Field")]
-        [DisplayText("AOA (deg)")]
+        [DisplayText("AOA (°)")]
         public float AOA { get; set; }
 
         [GroupText("Position")]
         [DisplayFieldName("groundcourse.Field")]
-        [DisplayText("GroundCourse (deg)")]
+        [DisplayText("GroundCourse (°)")]
         public float groundcourse
         {
             get => _groundcourse;
@@ -396,6 +429,15 @@ namespace MissionPlanner
         [GroupText("Position")]
         public float gpshdop { get; set; }
 
+        [DisplayFieldName("gpsvdop.Field")]
+        [DisplayText("Gps VDOP")]
+        [GroupText("Position")]
+        public float gpsvdop { get; set; }
+
+        [DisplayText("HDOP/VDOP")]
+        [GroupText("Position")]
+        public string gpshdopvdop => $"HDOP: {gpshdop:0.0} VDOP: {gpsvdop:0.0}";
+
         [DisplayFieldName("satcount.Field")]
         [DisplayText("Sat Count")]
         [GroupText("Position")]
@@ -421,7 +463,7 @@ namespace MissionPlanner
         public float gpshdg_acc { get; private set; }
 
         [DisplayFieldName("gpsyaw.Field")]
-        [DisplayText("GPS Yaw (deg)")]
+        [DisplayText("GPS Heading (°)")]
         [GroupText("Position")]
         public float gpsyaw { get; private set; }
 
@@ -446,6 +488,10 @@ namespace MissionPlanner
         [GroupText("Position")]
         public float gpshdop2 { get; set; }
 
+        [DisplayText("Gps VDOP2")]
+        [GroupText("Position")]
+        public float gpsvdop2 { get; set; }
+
         [DisplayText("Sat Count2")]
         [GroupText("Position")]
         public float satcount2 { get; set; }
@@ -453,7 +499,7 @@ namespace MissionPlanner
         [GroupText("Position")]
         public float groundspeed2 { get; set; }
 
-        [DisplayText("GroundCourse2 (deg)")]
+        [DisplayText("GroundCourse2 (°)")]
         [DisplayFieldName("groundcourse2.Field")]
         [GroupText("Position")]
         public float groundcourse2 { get; set; }
@@ -476,7 +522,7 @@ namespace MissionPlanner
         public float gpshdg_acc2 { get; private set; }
 
         [DisplayFieldName("gpsyaw2.Field")]
-        [DisplayText("GPS Yaw (deg)")]
+        [DisplayText("GPS2 Heading (°)")]
         [GroupText("Position")]
         public float gpsyaw2 { get; private set; }
 
@@ -498,7 +544,39 @@ namespace MissionPlanner
         public float airspeed
         {
             get => _airspeed * multiplierspeed;
-            set => _airspeed = value;
+            set
+            {
+                _airspeed = value;
+
+                // Calculate airspeed acceleration (rate of change)
+                if ((datetime - lastairspeedupdate).TotalSeconds >= 0.2 && oldairspeed != airspeed || lastairspeedupdate > datetime)
+                {
+                    _accel_air = (airspeed - oldairspeed) / (float)(datetime - lastairspeedupdate).TotalSeconds;
+                    if (float.IsInfinity(_accel_air))
+                        _accel_air = 0;
+                    lastairspeedupdate = datetime;
+                    oldairspeed = airspeed;
+                }
+
+                // Check for low airspeed against AIRSPEED_MIN param
+                try
+                {
+                    if (parent?.parent?.MAV.param.ContainsKey("AIRSPEED_MIN") == true)
+                    {
+                        lowairspeed = airspeed < (float)parent.parent.MAV.param["AIRSPEED_MIN"].Value;
+                    }
+                }
+                catch { }
+            }
+        }
+
+        [DisplayFieldName("accel_air.Field")]
+        [DisplayText("Airspeed Accel (speed/s)")]
+        [GroupText("Sensor")]
+        public float accel_air
+        {
+            get => _accel_air;
+            set => _accel_air = value;
         }
 
         [DisplayFieldName("targetairspeed.Field")]
@@ -531,7 +609,20 @@ namespace MissionPlanner
         public float groundspeed
         {
             get => _groundspeed * multiplierspeed;
-            set => _groundspeed = value;
+            set
+            {
+                _groundspeed = value;
+
+                // Check for low groundspeed against AIRSPEED_MIN param
+                try
+                {
+                    if (parent?.parent?.MAV.param.ContainsKey("AIRSPEED_MIN") == true)
+                    {
+                        lowgroundspeed = groundspeed < (float)parent.parent.MAV.param["AIRSPEED_MIN"].Value;
+                    }
+                }
+                catch { }
+            }
         }
 
         // accel
@@ -1017,7 +1108,7 @@ namespace MissionPlanner
 
         [GroupText("Attitude")]
         [DisplayFieldName("crit_AOA.Field")]
-        [DisplayText("Crit AOA (deg)")]
+        [DisplayText("Crit AOA (°)")]
         public float crit_AOA
         {
             get
@@ -1071,22 +1162,22 @@ namespace MissionPlanner
         //nav state
         [GroupText("NAV")]
         [DisplayFieldName("nav_roll.Field")]
-        [DisplayText("Roll Target (deg)")]
+        [DisplayText("Roll Target (°)")]
         public float nav_roll { get; set; }
 
         [GroupText("NAV")]
         [DisplayFieldName("nav_pitch.Field")]
-        [DisplayText("Pitch Target (deg)")]
+        [DisplayText("Pitch Target (°)")]
         public float nav_pitch { get; set; }
 
         [GroupText("NAV")]
         [DisplayFieldName("nav_bearing.Field")]
-        [DisplayText("Bearing Target (deg)")]
+        [DisplayText("Bearing Target (°)")]
         public float nav_bearing { get; set; }
 
         [GroupText("NAV")]
         [DisplayFieldName("target_bearing.Field")]
-        [DisplayText("Bearing Target (deg)")]
+        [DisplayText("Bearing Target (°)")]
         public float target_bearing { get; set; }
 
         [GroupText("NAV")]
@@ -1114,7 +1205,7 @@ namespace MissionPlanner
 
         [GroupText("NAV")]
         [DisplayFieldName("ber_error.Field")]
-        [DisplayText("Bearing Error (deg)")]
+        [DisplayText("Bearing Error (°)")]
         public float ber_error
         {
             get => target_bearing - yaw;
@@ -1257,7 +1348,7 @@ namespace MissionPlanner
 
         [JsonIgnore]
         [IgnoreDataMember]
-        public List<(DateTime time, string message)> messages { get; set; } = new List<(DateTime, string)>();
+        public List<(DateTime time, string message, byte severity)> messages { get; set; } = new List<(DateTime, string, byte)>();
 
         /// <summary>
         /// a message that originates from the mav
@@ -1410,7 +1501,6 @@ namespace MissionPlanner
                     return;
                 }
 
-                battery_usedmah += value * 1000.0 * (datetime - _lastcurrent).TotalHours;
                 _current = value;
                 _lastcurrent = datetime;
             }
@@ -1475,7 +1565,63 @@ namespace MissionPlanner
         [GroupText("Battery")]
         [DisplayFieldName("battery_mahperkm.Field")]
         [DisplayText("Bat efficiency (mah/km)")]
-        public double battery_mahperkm => battery_usedmah / (distTraveled / 1000.0f);
+        public double battery_mahperkm
+        {
+            get
+            {
+                UpdateInstantaneousEfficiency();
+                return _instantMahperkm;
+            }
+        }
+
+        [GroupText("Battery")]
+        [DisplayFieldName("battery_usedwh.Field")]
+        [DisplayText("Bat used (Wh)")]
+        public double battery_usedwh { get; set; }
+
+        [GroupText("Battery")]
+        [DisplayFieldName("battery_whperkm.Field")]
+        [DisplayText("Bat efficiency (Wh/km)")]
+        public double battery_whperkm
+        {
+            get
+            {
+                UpdateInstantaneousEfficiency();
+                return _instantWhperkm;
+            }
+        }
+
+        private void UpdateInstantaneousEfficiency()
+        {
+            var now = datetime;
+            if (_lastEfficiencyUpdate == DateTime.MinValue)
+            {
+                _lastEfficiencyUpdate = now;
+                _lastEfficiencyMah = battery_usedmah;
+                _lastEfficiencyWh = battery_usedwh;
+                _lastEfficiencyDist = distTraveled;
+                return;
+            }
+
+            var elapsed = (now - _lastEfficiencyUpdate).TotalSeconds;
+            if (elapsed < 1.0) return; // Update at most once per second
+
+            var deltaMah = battery_usedmah - _lastEfficiencyMah;
+            var deltaWh = battery_usedwh - _lastEfficiencyWh;
+            var deltaDist = (distTraveled - _lastEfficiencyDist) / multiplierdist; // Convert back to meters
+
+            if (deltaDist > 0.1) // At least 0.1m traveled
+            {
+                var deltaKm = deltaDist / 1000.0;
+                _instantMahperkm = deltaMah / deltaKm;
+                _instantWhperkm = deltaWh / deltaKm;
+            }
+
+            _lastEfficiencyUpdate = now;
+            _lastEfficiencyMah = battery_usedmah;
+            _lastEfficiencyWh = battery_usedwh;
+            _lastEfficiencyDist = distTraveled;
+        }
 
         [GroupText("Battery")]
         [DisplayFieldName("battery_kmleft.Field")]
@@ -1485,7 +1631,7 @@ namespace MissionPlanner
 
         [GroupText("Battery")]
         [DisplayFieldName("battery_usedmah.Field")]
-        [DisplayText("Bat used EST (mah)")]
+        [DisplayText("Bat used (mah)")]
         public double battery_usedmah { get; set; }
 
         [GroupText("Battery")] public double battery_cell1 { get; set; }
@@ -1825,7 +1971,7 @@ namespace MissionPlanner
         }
 
         [DisplayFieldName("ELToMAV.Field")]
-        [DisplayText("Elevation to Mav (deg)")]
+        [DisplayText("Elevation to Mav (°)")]
         [GroupText("Position")]
         public float ELToMAV
         {
@@ -1845,7 +1991,7 @@ namespace MissionPlanner
         }
 
         [DisplayFieldName("AZToMAV.Field")]
-        [DisplayText("Bearing to Mav (deg)")]
+        [DisplayText("Bearing to Mav (°)")]
         [GroupText("Position")]
         public float AZToMAV
         {
@@ -2564,7 +2710,7 @@ namespace MissionPlanner
                             wind_vel = highlatency.windspeed / 5.0f;
                             wind_dir = highlatency.wind_heading * 2;
                             gpshdop = highlatency.eph;
-                            // epv
+                            gpsvdop = highlatency.epv;
                             airspeed1_temp = highlatency.temperature_air;
                             climbrate = highlatency.climb_rate * 10;
                             battery_remaining = highlatency.battery;
@@ -3179,6 +3325,7 @@ namespace MissionPlanner
                                 }
 
                                 battery_usedmah = bats.current_consumed;
+                                battery_usedwh = bats.energy_consumed / 36.0; // hJ to Wh
                                 battery_remaining = bats.battery_remaining;
                                 battery_voltage = temp_battery_voltage;
                                 _current = bats.current_battery / 100.0f;
@@ -3369,6 +3516,9 @@ namespace MissionPlanner
                             if (gps.eph != ushort.MaxValue)
                                 gpshdop = (float)Math.Round(gps.eph / 100.0, 2);
 
+                            if (gps.epv != ushort.MaxValue)
+                                gpsvdop = (float)Math.Round(gps.epv / 100.0, 2);
+
                             if (gps.satellites_visible != byte.MaxValue)
                                 satcount = gps.satellites_visible;
 
@@ -3413,6 +3563,7 @@ namespace MissionPlanner
 
                             gpsstatus2 = gps.fix_type;
                             gpshdop2 = (float)Math.Round(gps.eph / 100.0, 2);
+                            gpsvdop2 = (float)Math.Round(gps.epv / 100.0, 2);
 
                             satcount2 = gps.satellites_visible;
 
@@ -4482,7 +4633,7 @@ namespace MissionPlanner
                 lastekfstatusreport = null;
                 mode = "Unknown";
                 _mode = 99999;
-                messages = new List<(DateTime time, string message)>();
+                messages = new List<(DateTime time, string message, byte severity)>();
                 useLocation = false;
                 rateattitude = rateattitudebackup;
                 rateposition = ratepositionbackup;
@@ -4649,6 +4800,34 @@ namespace MissionPlanner
             return desc;
         }
 
+        // Return the name of a customfield variable from its description.
+        // Allocate the customfield if necessary
+        public static string GetCustomField(string desc)
+        {
+            if(custom_field_names.ContainsValue(desc))
+            {
+                // Find the key for this value
+                foreach (var pair in custom_field_names)
+                {
+                    if (pair.Value == desc)
+                    {
+                        return pair.Key;
+                    }
+                }
+            }
+            // Allocate a new custom field
+            for (int i = 0; i <= 19; i++)
+            {
+                string key = "customfield" + i.ToString();
+                if (!custom_field_names.ContainsKey(key))
+                {
+                    custom_field_names.Add(key, desc);
+                    return key;
+                }
+            }
+            // This should be unreachable, unless we run out of customfields to allocate
+            return "";
+        }
 
         /// <summary>
         ///     use for main serial port only

@@ -1,145 +1,282 @@
-﻿using DeviceProgramming.Dfu;
-using Microsoft.Scripting.Utils;
 using MissionPlanner.Comms;
 using MissionPlanner.Utilities;
-using Newtonsoft.Json;
-using Newtonsoft.Json.Linq;
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using System.Net;
 using System.Net.Sockets;
-using System.Threading;
 using System.Windows.Forms;
 
 namespace MissionPlanner.Controls
 {
     public partial class SerialOutputPass : Form
     {
-        static TcpListener listener;
-        // Thread signal. 
-        public static ManualResetEvent tcpClientConnected = new ManualResetEvent(false);
+        // Track active connections with their listeners
+        private List<ConnectionInfo> activeConnections = new List<ConnectionInfo>();
+
+        private class ConnectionInfo
+        {
+            public string Type { get; set; }
+            public string Direction { get; set; }
+            public string Address { get; set; }
+            public bool WriteAccess { get; set; }
+            public MAVLinkInterface ComPort { get; set; }
+            public MAVLinkInterface.Mirror Mirror { get; set; }
+            public TcpListener Listener { get; set; }
+            public int RowIndex { get; set; }
+        }
 
         public SerialOutputPass()
         {
             InitializeComponent();
 
-            Go.DefaultCellStyle.NullValue = "Go";
-            myDataGridView1.UserDeletingRow += myDataGridView1_UserDeletingRow;
-            myDataGridView1.UserDeletedRow += myDataGridView1_UserDeletedRow;
-
-            chk_write.Checked = MainV2.comPort.MirrorStreamWrite;
-
-            CMB_serialport.Items.AddRange(SerialPort.GetPortNames());
-            CMB_serialport.Items.Add("TCP Host - 14550");
-            CMB_serialport.Items.Add("TCP Client");
-            CMB_serialport.Items.Add("UDP Host - 14550");
-            CMB_serialport.Items.Add("UDP Client");
-
-            if (MainV2.comPort.MirrorStream != null && MainV2.comPort.MirrorStream.IsOpen || listener != null)
-            {
-                BUT_connect.Text = Strings.Stop;
-            }
-
             MissionPlanner.Utilities.Tracking.AddPage(this.GetType().ToString(), this.Text);
+        }
 
-            try
+        private void SerialOutputPass_Load(object sender, EventArgs e)
+        {
+            // Set default selections
+            cmbType.SelectedIndex = 0; // TCP
+            cmbDirection.SelectedIndex = 1; // Outbound
+
+            // Refresh the grid with any existing mirrors
+            RefreshConnectionsList();
+
+            Log("MAVLink Output ready");
+        }
+
+        private void cmbType_SelectedIndexChanged(object sender, EventArgs e)
+        {
+            UpdateUIForConnectionType();
+        }
+
+        private void cmbDirection_SelectedIndexChanged(object sender, EventArgs e)
+        {
+            UpdateUIForConnectionType();
+        }
+
+        private void UpdateUIForConnectionType()
+        {
+            string type = cmbType.SelectedItem?.ToString() ?? "TCP";
+            string direction = cmbDirection.SelectedItem?.ToString() ?? "Outbound";
+
+            switch (type)
             {
-                Load();
-            }
-            catch (Exception ex) {
-                CustomMessageBox.Show("Failed to load list: " + ex.Message);
+                case "Serial":
+                    lblDirection.Visible = false;
+                    cmbDirection.Visible = false;
+                    lblPort.Text = "COM Port:";
+                    txtPort.Text = "";
+                    lblExtra.Text = "Baud Rate:";
+                    txtExtra.Text = "115200";
+                    break;
+
+                case "TCP":
+                case "UDP":
+                    lblDirection.Visible = true;
+                    cmbDirection.Visible = true;
+
+                    if (direction == "Inbound")
+                    {
+                        lblPort.Text = "Listen Port:";
+                        txtPort.Text = "14550";
+                        lblExtra.Text = "";
+                        txtExtra.Text = "";
+                        txtExtra.Visible = false;
+                        lblExtra.Visible = false;
+                    }
+                    else // Outbound
+                    {
+                        lblPort.Text = "Port:";
+                        txtPort.Text = "14550";
+                        lblExtra.Text = "Host:";
+                        txtExtra.Text = "127.0.0.1";
+                        txtExtra.Visible = true;
+                        lblExtra.Visible = true;
+                    }
+                    break;
             }
         }
 
-        private void BUT_connect_Click(object sender, EventArgs e)
+        private void btnAdd_Click(object sender, EventArgs e)
         {
-            if (MainV2.comPort.MirrorStream != null && MainV2.comPort.MirrorStream.IsOpen || listener != null)
+            try
             {
-                // stop the listener first, so it cannot attach a new client to the closed stream
-                listener?.Stop();
-                listener = null;
-                MainV2.comPort.MirrorStream?.Close();
-                BUT_connect.Text = Strings.Connect;
-            }
-            else
-            {
-                try
+                string type = cmbType.SelectedItem?.ToString();
+                string direction = cmbDirection.SelectedItem?.ToString() ?? "-";
+                bool writeAccess = chkWriteAccess.Checked;
+
+                if (string.IsNullOrEmpty(type))
                 {
-                    switch (CMB_serialport.Text)
-                    {
-                        case "TCP Host - 14550":
-                        case "TCP Host":
+                    CustomMessageBox.Show("Please select a connection type.");
+                    return;
+                }
+
+                MAVLinkInterface.Mirror mirror = new MAVLinkInterface.Mirror();
+                mirror.MirrorStreamWrite = writeAccess;
+                string address = "";
+                TcpListener listener = null;
+
+                switch (type)
+                {
+                    case "TCP":
+                        if (direction == "Inbound")
+                        {
+                            int port;
+                            if (!int.TryParse(txtPort.Text, out port))
                             {
-                                var stream = new TcpSerial();
-                                MainV2.comPort.MirrorStream = stream;
-                                CMB_baudrate.SelectedIndex = 0;
-                                int port = 14550;
-                                if (InputBox.Show("Port", "Enter port", ref port) != DialogResult.OK)
-                                    return;
-                                listener = new TcpListener(System.Net.IPAddress.Any, port);
-                                listener.Start(0);
-                                // the callback only needs the stream to hand the accepted client to
-                                listener.BeginAcceptTcpClient(new AsyncCallback(DoAcceptTcpClientCallback),
-                                    (listener, stream));
-                                BUT_connect.Text = Strings.Stop;
+                                CustomMessageBox.Show("Invalid port number.");
                                 return;
                             }
 
-                        case "TCP Client":
+                            var tcp = new TcpSerial();
+                            mirror.MirrorStream = tcp;
+                            listener = new TcpListener(IPAddress.Any, port);
+                            listener.Start(0);
+                            listener.BeginAcceptTcpClient(DoAcceptTcpClientCallback, (listener, tcp));
 
-                            MainV2.comPort.MirrorStream = new TcpSerial() { retrys = 999999, autoReconnect = true, ConfigRef = "SerialOutputPassTCP" };
-                            CMB_baudrate.SelectedIndex = 0;
-                            break;
-                        case "UDP Host - 14550":
+                            address = $":{port}";
+                            Log($"TCP listener started on port {port}");
+                        }
+                        else // Outbound
+                        {
+                            string host = txtExtra.Text.Trim();
+                            string port = txtPort.Text.Trim();
+
+                            if (string.IsNullOrEmpty(host) || string.IsNullOrEmpty(port))
                             {
-                                int port = 14550;
-                                if (InputBox.Show("Port", "Enter port", ref port) != DialogResult.OK)
-                                    return;
-                                MainV2.comPort.MirrorStream = new UdpSerial()
-                                { ConfigRef = "SerialOutputPassUDP", Port = port.ToString() };
-                                CMB_baudrate.SelectedIndex = 0;
-                                break;
+                                CustomMessageBox.Show("Please enter host and port.");
+                                return;
                             }
 
-                        case "UDP Client":
-                            MainV2.comPort.MirrorStream = new UdpSerialConnect() { ConfigRef = "SerialOutputPassUDPCL" };
-                            CMB_baudrate.SelectedIndex = 0;
-                            break;
-                        default:
-                            MainV2.comPort.MirrorStream = new SerialPort();
-                            MainV2.comPort.MirrorStream.PortName = CMB_serialport.Text;
-                            break;
-                    }
-                }
-                catch
-                {
-                    CustomMessageBox.Show(Strings.InvalidPortName);
-                    return;
+                            mirror.MirrorStream = new TcpSerial()
+                            {
+                                retrys = 999999,
+                                autoReconnect = true,
+                                Host = host,
+                                Port = port,
+                                ConfigRef = "SerialOutputPassTCP"
+                            };
+                            mirror.MirrorStream.Open();
+
+                            address = $"{host}:{port}";
+                            Log($"TCP connection established to {address}");
+                        }
+                        break;
+
+                    case "UDP":
+                        if (direction == "Inbound")
+                        {
+                            int port;
+                            if (!int.TryParse(txtPort.Text, out port))
+                            {
+                                CustomMessageBox.Show("Invalid port number.");
+                                return;
+                            }
+
+                            var udp = new UdpSerial()
+                            {
+                                ConfigRef = "SerialOutputPassUDP",
+                                Port = port.ToString()
+                            };
+                            udp.client = new UdpClient(port);
+                            udp.IsOpen = true;
+                            mirror.MirrorStream = udp;
+
+                            address = $":{port}";
+                            Log($"UDP listener started on port {port}");
+                        }
+                        else // Outbound
+                        {
+                            string host = txtExtra.Text.Trim();
+                            int port;
+                            if (!int.TryParse(txtPort.Text, out port) || string.IsNullOrEmpty(host))
+                            {
+                                CustomMessageBox.Show("Please enter valid host and port.");
+                                return;
+                            }
+
+                            var udp = new UdpSerialConnect()
+                            {
+                                ConfigRef = "SerialOutputPassUDPCL"
+                            };
+                            udp.hostEndPoint = new IPEndPoint(IPAddress.Parse(host), port);
+                            udp.client = new UdpClient();
+                            udp.IsOpen = true;
+                            mirror.MirrorStream = udp;
+
+                            address = $"{host}:{port}";
+                            Log($"UDP connection established to {address}");
+                        }
+                        break;
+
+                    case "Serial":
+                        string comPort = txtPort.Text.Trim();
+                        int baudRate;
+                        if (!int.TryParse(txtExtra.Text, out baudRate))
+                        {
+                            CustomMessageBox.Show("Invalid baud rate.");
+                            return;
+                        }
+
+                        if (string.IsNullOrEmpty(comPort))
+                        {
+                            CustomMessageBox.Show("Please enter a COM port name.");
+                            return;
+                        }
+
+                        mirror.MirrorStream = new SerialPort();
+                        mirror.MirrorStream.PortName = comPort;
+                        mirror.MirrorStream.BaudRate = baudRate;
+                        mirror.MirrorStream.Open();
+                        direction = "-";
+
+                        address = $"{comPort}@{baudRate}";
+                        Log($"Serial port {address} opened");
+                        break;
+
+                    default:
+                        CustomMessageBox.Show("Unknown connection type.");
+                        return;
                 }
 
-                try
+                // AddMirror replaces the list under the interface's lock: the reader thread enumerates
+                // Mirrors, and the legacy MirrorStream setter may be replacing it from another thread
+                var comPortInterface = MainV2.comPort;
+                comPortInterface.AddMirror(mirror);
+
+                // Add to our tracking list
+                var connInfo = new ConnectionInfo
                 {
-                    MainV2.comPort.MirrorStream.BaudRate = int.Parse(CMB_baudrate.Text);
-                }
-                catch
-                {
-                    CustomMessageBox.Show(Strings.InvalidBaudRate);
-                    return;
-                }
-                try
-                {
-                    MainV2.comPort.MirrorStream.Open();
-                }
-                catch
-                {
-                    CustomMessageBox.Show("Error Connecting\nif using com0com please rename the ports to COM??");
-                    return;
-                }
+                    ComPort = comPortInterface,
+                    Type = type,
+                    Direction = direction,
+                    Address = address,
+                    WriteAccess = writeAccess,
+                    Mirror = mirror,
+                    Listener = listener
+                };
+
+                // Add row to grid
+                int rowIndex = dgvConnections.Rows.Add(
+                    type,
+                    direction,
+                    address,
+                    "Connected",
+                    writeAccess
+                );
+                connInfo.RowIndex = rowIndex;
+                dgvConnections.Rows[rowIndex].Tag = connInfo;
+
+                activeConnections.Add(connInfo);
+            }
+            catch (Exception ex)
+            {
+                Log($"Error: {ex.Message}");
+                CustomMessageBox.Show($"Failed to create connection: {ex.Message}");
             }
         }
 
-        void DoAcceptTcpClientCallback(IAsyncResult ar)
+        private void DoAcceptTcpClientCallback(IAsyncResult ar)
         {
             // the listener that accepted the client and the stream the client is handed to
             var state = (ValueTuple<TcpListener, TcpSerial>)ar.AsyncState;
@@ -155,243 +292,195 @@ namespace MissionPlanner.Controls
                 tcp.client = client;
                 previous?.Close();
 
-                listener.BeginAcceptTcpClient(new AsyncCallback(DoAcceptTcpClientCallback), state);
+                // Log on UI thread. The form may have closed (the mirror keeps running), and a failed
+                // log must not reach the catch below, which treats its exceptions as a stopped listener
+                try
+                {
+                    var remote = client.Client.RemoteEndPoint?.ToString();
+                    if (!IsDisposed && IsHandleCreated)
+                    {
+                        BeginInvoke((Action)(() =>
+                        {
+                            Log($"TCP client connected from {remote}");
+                        }));
+                    }
+                }
+                catch
+                {
+                }
+
+                // Continue accepting more clients
+                listener.BeginAcceptTcpClient(DoAcceptTcpClientCallback, state);
             }
             catch (Exception ex) when (ex is ObjectDisposedException || ex is SocketException || ex is InvalidOperationException)
             {
-                // listener was stopped. StopMirror stops the listener before closing the stream, so a client
+                // listener was stopped. StopConnection stops the listener before closing the stream, so a client
                 // accepted while stopping may have been set after the close and has to be closed here
                 client?.Close();
             }
-        }
-
-        private void chk_write_CheckedChanged(object sender, EventArgs e)
-        {
-            MainV2.comPort.MirrorStreamWrite = chk_write.Checked;
-        }
-
-
-        private void myDataGridView1_CellEndEdit(object sender, DataGridViewCellEventArgs e)
-        {
-            // Write is not part of the row key, so it can be changed on a running mirror
-            if (e.ColumnIndex == Write.Index && e.RowIndex >= 0 &&
-                Active.TryGetValue(RowKey(e.RowIndex), out var active))
-                active.Mirror.MirrorStreamWrite =
-                    Convert.ToBoolean(myDataGridView1[Write.Index, e.RowIndex].Value ?? false);
-
-            Save();
-            UpdateRowStates();
-        }
-
-        private void Save() 
-        {
-            List<string> ans = new List<string>();
-            myDataGridView1.Rows.ForEach<DataGridViewRow>(x => 
+            catch (Exception ex)
             {
-                if (x.IsNewRow)
-                    return;
-
-                // the Go/Stop text is state, not a setting
-                var line = x.Cells.Select(i =>
-                        ((DataGridViewCell)i).ColumnIndex == Go.Index ? "Go" : ((DataGridViewCell)i).FormattedValue)
-                    .ToJSON(Formatting.None);
-                ans.Add(line);
-            });
-
-            // SetList ignores an empty list, so deleting the last row has to remove the key
-            if (ans.Count == 0)
-                Settings.Instance.Remove(configlist);
-            else
-                Settings.Instance.SetList(configlist, ans);
-        }
-
-        private void Load()
-        {
-            var ans = Settings.Instance.GetList(configlist);
-
-            foreach (string row in ans)
-            {
-                if (row == null || row == "")
-                    continue;
-                var data = ((JArray)JsonConvert.DeserializeObject(row)).Select(a => ((JValue)a).Value).ToArray();
-                myDataGridView1.Rows.Add(data);
-            }
-
-            UpdateRowStates();
-        }
-
-        string configlist = "serialpasslist";
-
-        class ActiveMirror
-        {
-            public MAVLinkInterface ComPort;
-            public MAVLinkInterface.Mirror Mirror;
-            public TcpListener Listener;
-        }
-
-        // keyed by the row settings, not the row index: rows are sorted, deleted and reloaded when the form reopens
-        static private Dictionary<string, ActiveMirror> Active = new Dictionary<string, ActiveMirror>();
-
-        private string CellText(DataGridViewColumn column, int rowIndex)
-        {
-            return myDataGridView1[column.Index, rowIndex].Value?.ToString().Trim() ?? "";
-        }
-
-        private string RowKey(int rowIndex)
-        {
-            return string.Join("|", CellText(Type, rowIndex), CellText(Direction, rowIndex), CellText(Port, rowIndex),
-                CellText(Extra, rowIndex));
-        }
-
-        private void UpdateRowStates()
-        {
-            foreach (DataGridViewRow row in myDataGridView1.Rows)
-            {
-                if (row.IsNewRow)
-                    continue;
-
-                var running = Active.ContainsKey(RowKey(row.Index));
-                row.Cells[Go.Index].Value = running ? "Stop" : "Go";
-
-                // a running row must keep its key, otherwise it can no longer be stopped
-                foreach (DataGridViewCell cell in row.Cells)
+                if (!IsDisposed && IsHandleCreated)
                 {
-                    if (cell.ColumnIndex != Go.Index && cell.ColumnIndex != Write.Index)
-                        cell.ReadOnly = running;
+                    BeginInvoke((Action)(() =>
+                    {
+                        Log($"TCP accept error: {ex.Message}");
+                    }));
                 }
             }
         }
 
-        private void myDataGridView1_DataError(object sender, DataGridViewDataErrorEventArgs e)
+        private void dgvConnections_CellContentClick(object sender, DataGridViewCellEventArgs e)
         {
-            
-        }
-
-        private void myDataGridView1_UserDeletingRow(object sender, DataGridViewRowCancelEventArgs e)
-        {
-            var key = RowKey(e.Row.Index);
-            if (Active.ContainsKey(key))
+            // Check if Stop button was clicked
+            if (e.ColumnIndex == colStop.Index && e.RowIndex >= 0)
             {
-                StopMirror(key);
-                UpdateRowStates();
+                StopConnection(e.RowIndex);
             }
         }
 
-        private void myDataGridView1_UserDeletedRow(object sender, DataGridViewRowEventArgs e)
+        private void StopConnection(int rowIndex)
         {
-            Save();
-        }
-
-        private void myDataGridView1_CellContentClick(object sender, DataGridViewCellEventArgs e)
-        {
-            if (e.ColumnIndex != Go.Index || e.RowIndex < 0 || myDataGridView1.Rows[e.RowIndex].IsNewRow)
-                return;
-
-            var key = RowKey(e.RowIndex);
-
             try
             {
-                if (Active.ContainsKey(key))
-                    StopMirror(key);
-                else
-                    StartMirror(e.RowIndex, key);
+                var row = dgvConnections.Rows[rowIndex];
+                var connInfo = row.Tag as ConnectionInfo;
+
+                if (connInfo != null)
+                {
+                    // Stop listener if exists
+                    if (connInfo.Listener != null)
+                    {
+                        connInfo.Listener.Stop();
+                        connInfo.Listener = null;
+                    }
+
+                    // Close stream
+                    if (connInfo.Mirror?.MirrorStream != null)
+                    {
+                        try
+                        {
+                            connInfo.Mirror.MirrorStream.Close();
+                        }
+                        catch { }
+                    }
+
+                    // Remove from the interface it was added to
+                    if (connInfo.Mirror != null)
+                    {
+                        (connInfo.ComPort ?? MainV2.comPort).RemoveMirror(connInfo.Mirror);
+                    }
+
+                    activeConnections.Remove(connInfo);
+
+                    Log($"Stopped {connInfo.Type} connection to {connInfo.Address}");
+                }
+
+                // Remove row from grid
+                dgvConnections.Rows.RemoveAt(rowIndex);
+
+                // Update row indices for remaining connections
+                for (int i = 0; i < dgvConnections.Rows.Count; i++)
+                {
+                    var info = dgvConnections.Rows[i].Tag as ConnectionInfo;
+                    if (info != null)
+                    {
+                        info.RowIndex = i;
+                    }
+                }
             }
             catch (Exception ex)
             {
-                CustomMessageBox.Show("Error: " + ex.Message);
+                Log($"Error stopping connection: {ex.Message}");
             }
-
-            UpdateRowStates();
         }
 
-        private void StartMirror(int rowIndex, string key)
+        private void RefreshConnectionsList()
         {
-            var protocol = CellText(Type, rowIndex);
-            var direction = CellText(Direction, rowIndex);
-            var port = CellText(Port, rowIndex);
-            var extra = CellText(Extra, rowIndex);
-            var write = Convert.ToBoolean(myDataGridView1[Write.Index, rowIndex].Value ?? false);
-
-            MAVLinkInterface.Mirror mirror = new MAVLinkInterface.Mirror() { MirrorStreamWrite = write };
-            TcpListener tcpListener = null;
-
-            if (protocol == "TCP")
+            // Show any existing mirrors from MainV2.comPort.Mirrors
+            foreach (var mirror in MainV2.comPort.Mirrors)
             {
-                if (direction == "Inbound")
+                if (mirror.MirrorStream != null)
                 {
-                    var tcp = new TcpSerial();
-                    mirror.MirrorStream = tcp;
-                    tcpListener = new TcpListener(System.Net.IPAddress.Any, int.Parse(port));
-                    tcpListener.Start(0);
-                    tcpListener.BeginAcceptTcpClient(new AsyncCallback(DoAcceptTcpClientCallback), (tcpListener, tcp));
-                }
-                else if (direction == "Outbound")
-                {
-                    mirror.MirrorStream = new TcpSerial() { retrys = 999999, autoReconnect = true, Host = extra, Port = port, ConfigRef = "SerialOutputPassTCP" };
-                    mirror.MirrorStream.Open();
+                    string type = "Unknown";
+                    string direction = "-";
+                    string address = "";
+
+                    if (mirror.MirrorStream is TcpSerial)
+                    {
+                        type = "TCP";
+                        var tcp = mirror.MirrorStream as TcpSerial;
+                        address = $"{tcp.Host}:{tcp.Port}";
+                        direction = string.IsNullOrEmpty(tcp.Host) ? "Inbound" : "Outbound";
+                    }
+                    else if (mirror.MirrorStream is UdpSerial)
+                    {
+                        type = "UDP";
+                        direction = "Inbound";
+                        var udp = mirror.MirrorStream as UdpSerial;
+                        address = $":{udp.Port}";
+                    }
+                    else if (mirror.MirrorStream is UdpSerialConnect)
+                    {
+                        type = "UDP";
+                        direction = "Outbound";
+                        var udp = mirror.MirrorStream as UdpSerialConnect;
+                        address = udp.hostEndPoint?.ToString() ?? "";
+                    }
+                    else if (mirror.MirrorStream is SerialPort)
+                    {
+                        type = "Serial";
+                        var serial = mirror.MirrorStream as SerialPort;
+                        address = $"{serial.PortName}@{serial.BaudRate}";
+                    }
+
+                    string status = mirror.MirrorStream.IsOpen ? "Connected" : "Disconnected";
+
+                    int rowIndex = dgvConnections.Rows.Add(
+                        type,
+                        direction,
+                        address,
+                        status,
+                        mirror.MirrorStreamWrite
+                    );
+
+                    var connInfo = new ConnectionInfo
+                    {
+                        ComPort = MainV2.comPort,
+                        Type = type,
+                        Direction = direction,
+                        Address = address,
+                        WriteAccess = mirror.MirrorStreamWrite,
+                        Mirror = mirror,
+                        RowIndex = rowIndex
+                    };
+                    dgvConnections.Rows[rowIndex].Tag = connInfo;
+                    activeConnections.Add(connInfo);
                 }
             }
-            else if (protocol == "UDP")
-            {
-                if (direction == "Inbound")
-                {
-                    var udp = new UdpSerial()
-                    { ConfigRef = "SerialOutputPassUDP", Port = port };
-                    udp.client = new UdpClient(int.Parse(port));
-                    mirror.MirrorStream = udp;
-                    udp.IsOpen = true;
-                    mirror.MirrorStream.Open();
-                }
-                else if (direction == "Outbound")
-                {
-                    var udp = new UdpSerialConnect() { ConfigRef = "SerialOutputPassUDPCL" };
-                    udp.hostEndPoint = new IPEndPoint(IPAddress.Parse(extra), int.Parse(port));
-                    udp.client = new UdpClient();
-                    udp.IsOpen = true;
-                    mirror.MirrorStream = udp;
-                }
-            }
-            else if (protocol == "Serial")
-            {
-                mirror.MirrorStream = new SerialPort();
-                mirror.MirrorStream.PortName = port;
-                mirror.MirrorStream.BaudRate = int.Parse(extra);
-                mirror.MirrorStream.Open();
-            }
-
-            if (mirror.MirrorStream == null)
-                throw new ArgumentException("Select Type and Direction");
-
-            var comPort = MainV2.comPort;
-            // AddMirror replaces the list under the interface's lock: the reader thread enumerates
-            // Mirrors, and the legacy MirrorStream setter may be replacing it from another thread
-            comPort.AddMirror(mirror);
-
-            Active[key] = new ActiveMirror() { ComPort = comPort, Mirror = mirror, Listener = tcpListener };
         }
 
-        private void StopMirror(string key)
+        private void Log(string message)
         {
-            var active = Active[key];
-            Active.Remove(key);
-
-            active.ComPort.RemoveMirror(active.Mirror);
-
-            try
+            if (InvokeRequired)
             {
-                active.Listener?.Stop();
-            }
-            catch
-            {
+                BeginInvoke((Action)(() => Log(message)));
+                return;
             }
 
-            try
-            {
-                active.Mirror.MirrorStream?.Close();
-            }
-            catch
-            {
-            }
+            txtLog.AppendText($"[{DateTime.Now:HH:mm:ss}] {message}\r\n");
+        }
+
+        private void btnClear_Click(object sender, EventArgs e)
+        {
+            txtLog.Clear();
+        }
+
+        private void SerialOutputPass_FormClosing(object sender, FormClosingEventArgs e)
+        {
+            // Note: We don't stop connections on form close
+            // They should continue running in the background
+            // User can reopen the form to see/manage them
         }
     }
 }

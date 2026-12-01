@@ -12,6 +12,7 @@ using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 using WebCamService;
 
@@ -22,10 +23,20 @@ namespace MissionPlanner.GCSViews.ConfigurationView
         private List<CultureInfo> _languages;
         private bool startup;
         static temp temp;
+        private GroupColumnsPanel layoutRoot;
+        private readonly CheckBox CHK_startFullscreen;
 
         public ConfigPlanner()
         {
             startup = true;
+
+            CHK_startFullscreen = new CheckBox
+            {
+                Name = "CHK_startFullscreen",
+                AutoSize = true,
+                Text = "Always start fullscreen"
+            };
+            CHK_startFullscreen.CheckedChanged += CHK_startFullscreen_CheckedChanged;
 
             InitializeComponent();
             CMB_Layout.Items.Add(DisplayNames.Basic);
@@ -44,12 +55,547 @@ namespace MissionPlanner.GCSViews.ConfigurationView
             CMB_severity.Items.Add(SeverityLevel.Debug);
 
             cmb_secondarydisplaystyle.DataSource = Enum.GetNames(typeof(Maps.GMapMarkerBase.InactiveDisplayStyleEnum));
-            cmb_secondarydisplaystyle.Text = Settings.Instance.GetString(
-                "GMapMarkerBase_InactiveDisplayStyle",
-                Maps.GMapMarkerBase.InactiveDisplayStyleEnum.Normal.ToString()
-            );
+            cmb_secondarydisplaystyle.Text = Maps.GMapMarkerBase.InactiveDisplayStyle.ToString();
+
+            BuildLayout();
         }
 
+        private void BuildLayout()
+        {
+            SuspendLayout();
+
+            layoutRoot = new GroupColumnsPanel
+            {
+                Name = "layoutRoot",
+                Dock = DockStyle.Fill,
+                AutoScroll = true,
+                Padding = new Padding(10),
+                Margin = new Padding(0)
+            };
+
+            layoutRoot.Controls.Add(CreateConnectivityGroup());
+            layoutRoot.Controls.Add(CreateLayoutAndAppearanceGroup());
+            layoutRoot.Controls.Add(CreateMapAndDisplayGroup());
+            layoutRoot.Controls.Add(CreateTelemetryGroup());
+            layoutRoot.Controls.Add(CreateUnitsGroup());
+            layoutRoot.Controls.Add(CreateSpeechAndAudioGroup());
+            layoutRoot.Controls.Add(CreateUpdatesGroup());
+            layoutRoot.Controls.Add(CreateConfigurationGroup());
+            layoutRoot.Controls.Add(CreateKeyboardShortcutsGroup());
+
+            Controls.Clear();
+            Controls.Add(layoutRoot);
+
+            ResumeLayout(true);
+        }
+
+        /// <summary>
+        /// Lays the setting groups out in equal-width columns, putting each in turn under the shortest column, so
+        /// boxes of different heights pack without gaps. Groups tagged <see cref="FullWidth"/> go under all the
+        /// columns, as wide as they are together.
+        /// </summary>
+        private class GroupColumnsPanel : Panel
+        {
+            private const int MinColumnWidth = 400;
+            private const int Gap = 10;
+
+            public static readonly object FullWidth = new object();
+
+            protected override void OnLayout(LayoutEventArgs levent)
+            {
+                var visible = Controls.Cast<Control>().Where(c => c.Visible).ToList();
+                var groups = visible.Where(c => c.Tag != FullWidth).ToList();
+                var wide = visible.Where(c => c.Tag == FullWidth).ToList();
+                int width = ClientSize.Width - Padding.Horizontal;
+                if (visible.Count == 0 || width <= 0)
+                {
+                    base.OnLayout(levent);
+                    return;
+                }
+
+                int columns = Math.Max(1, Math.Min(groups.Count, (width + Gap) / (MinColumnWidth + Gap)));
+                int columnWidth = Math.Max(MinColumnWidth, (width - (columns - 1) * Gap) / columns);
+                int fullWidth = columns * columnWidth + (columns - 1) * Gap;
+
+                // the groups size their height to their content; pin their width to the column's (or all of them)
+                SuspendLayout();
+                foreach (var group in visible)
+                {
+                    int groupWidth = wide.Contains(group) ? fullWidth : columnWidth;
+                    group.MinimumSize = new Size(groupWidth, 0);
+                    group.MaximumSize = new Size(groupWidth, 0);
+                }
+                ResumeLayout(false);
+
+                base.OnLayout(levent);
+
+                var bottoms = new int[columns];
+                var origin = DisplayRectangle.Location;
+                SuspendLayout();
+                foreach (var group in groups)
+                {
+                    int column = Array.IndexOf(bottoms, bottoms.Min());
+                    group.Location = new Point(origin.X + column * (columnWidth + Gap), origin.Y + bottoms[column]);
+                    bottoms[column] += group.Height + Gap;
+                }
+
+                int bottom = bottoms.Max();
+                foreach (var group in wide)
+                {
+                    group.Location = new Point(origin.X, origin.Y + bottom);
+                    bottom += group.Height + Gap;
+                }
+                ResumeLayout(false);
+
+                // the scroll range follows the groups' new places
+                AdjustFormScrollbars(AutoScroll);
+            }
+        }
+
+        private GroupBox CreateGroupBox(string title)
+        {
+            return new GroupBox
+            {
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                Padding = new Padding(10),
+                Text = title,
+                Margin = new Padding(5)
+            };
+        }
+
+        private TableLayoutPanel CreateTableLayout(int columns)
+        {
+            var table = new TableLayoutPanel
+            {
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                Dock = DockStyle.Fill,
+                ColumnCount = columns
+            };
+
+            if (columns > 0)
+            {
+                table.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            }
+            if (columns > 1)
+            {
+                table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            }
+            if (columns > 2)
+            {
+                table.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            }
+
+            return table;
+        }
+
+        private FlowLayoutPanel CreateWrapFlow(FlowDirection direction = FlowDirection.LeftToRight)
+        {
+            return new FlowLayoutPanel
+            {
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                FlowDirection = direction,
+                WrapContents = true,
+                Dock = DockStyle.Top
+            };
+        }
+
+        private Control CreateLayoutAndAppearanceGroup()
+        {
+            var group = CreateGroupBox($"{label5.Text} / {label4.Text}");
+            var table = CreateTableLayout(3);
+
+            table.Controls.Add(label5, 0, 0);
+            table.Controls.Add(CMB_Layout, 1, 0);
+            table.SetColumnSpan(CMB_Layout, 2);
+
+            table.Controls.Add(label4, 0, 1);
+            table.Controls.Add(CMB_theme, 1, 1);
+            table.Controls.Add(BUT_themecustom, 2, 1);
+
+            table.Controls.Add(label93, 0, 2);
+            table.Controls.Add(CMB_language, 1, 2);
+            table.SetColumnSpan(CMB_language, 2);
+
+            table.Controls.Add(label94, 0, 3);
+            table.Controls.Add(CMB_osdcolor, 1, 3);
+            table.SetColumnSpan(CMB_osdcolor, 2);
+
+            var severityLabel = new Label { AutoSize = true, Text = "Severity" };
+            table.Controls.Add(severityLabel, 0, 4);
+            table.Controls.Add(CMB_severity, 1, 4);
+            table.SetColumnSpan(CMB_severity, 2);
+
+            table.Controls.Add(label8, 0, 5);
+            table.SetColumnSpan(label8, 3);
+
+            var optionsFlow = CreateWrapFlow();
+            optionsFlow.Controls.Add(chk_analytics);
+            optionsFlow.Controls.Add(CHK_beta);
+            optionsFlow.Controls.Add(CHK_Password);
+            optionsFlow.Controls.Add(CHK_params_bg);
+            optionsFlow.Controls.Add(CHK_AutoParamCommit);
+            optionsFlow.Controls.Add(chk_slowMachine);
+            optionsFlow.Controls.Add(CHK_startFullscreen);
+            table.Controls.Add(optionsFlow, 0, 6);
+            table.SetColumnSpan(optionsFlow, 3);
+
+            group.Controls.Add(table);
+            return group;
+        }
+
+        private Control CreateConfigurationGroup()
+        {
+            var group = CreateGroupBox("Configuration");
+            var table = CreateTableLayout(3);
+
+            table.Controls.Add(label_configprofile, 0, 0);
+            table.Controls.Add(CMB_configprofile, 1, 0);
+            table.SetColumnSpan(CMB_configprofile, 2);
+
+            var saveFlow = new FlowLayoutPanel
+            {
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                FlowDirection = FlowDirection.LeftToRight,
+                WrapContents = false,
+                Dock = DockStyle.Fill,
+                Margin = new Padding(0)
+            };
+            saveFlow.Controls.Add(TXT_newconfigname);
+            saveFlow.Controls.Add(BUT_saveconfig);
+            table.Controls.Add(saveFlow, 1, 1);
+            table.SetColumnSpan(saveFlow, 2);
+
+            group.Controls.Add(table);
+            return group;
+        }
+
+        /// <summary>
+        /// The keyboard shortcuts, by where they work, read from their [KeyboardShortcut] declarations: a shortcut
+        /// added or changed in the code shows here as it is.
+        /// </summary>
+        private Control CreateKeyboardShortcutsGroup()
+        {
+            var group = CreateGroupBox("Keyboard Shortcuts");
+            group.Tag = GroupColumnsPanel.FullWidth;
+            var table = CreateTableLayout(2);
+
+            string scope = null;
+            int row = 0;
+            foreach (var shortcut in KeyboardShortcuts.All)
+            {
+                if (shortcut.Scope != scope)
+                {
+                    scope = shortcut.Scope;
+                    var header = new Label
+                    {
+                        AutoSize = true,
+                        Text = scope,
+                        Margin = new Padding(3, row == 0 ? 3 : 12, 3, 3)
+                    };
+                    header.Font = new Font(header.Font, FontStyle.Bold);
+                    table.Controls.Add(header, 0, row);
+                    table.SetColumnSpan(header, 2);
+                    row++;
+                }
+
+                table.Controls.Add(new Label
+                {
+                    AutoSize = true,
+                    Text = shortcut.KeysText,
+                    Margin = new Padding(15, 3, 20, 3)
+                }, 0, row);
+                table.Controls.Add(new Label { AutoSize = true, Text = shortcut.Description }, 1, row);
+                row++;
+            }
+
+            group.Controls.Add(table);
+            return group;
+        }
+
+        private Control CreateSpeechAndAudioGroup()
+        {
+            var group = CreateGroupBox(label95.Text);
+            var table = CreateTableLayout(1);
+
+            table.Controls.Add(CHK_enablespeech, 0, 0);
+
+            var speechFlow = CreateWrapFlow();
+            speechFlow.Controls.Add(CHK_speechArmedOnly);
+            speechFlow.Controls.Add(CHK_speechwaypoint);
+            speechFlow.Controls.Add(CHK_speechmode);
+            speechFlow.Controls.Add(CHK_speechcustom);
+            speechFlow.Controls.Add(CHK_speechbattery);
+            speechFlow.Controls.Add(CHK_speechaltwarning);
+            speechFlow.Controls.Add(CHK_speecharmdisarm);
+            speechFlow.Controls.Add(CHK_speechlowspeed);
+            speechFlow.Controls.Add(CHK_speechadsb);
+            table.Controls.Add(speechFlow, 0, 1);
+
+            var audioFlow = CreateWrapFlow();
+            audioFlow.Controls.Add(BUT_Vario);
+            table.Controls.Add(audioFlow, 0, 2);
+
+            group.Controls.Add(table);
+
+            // In a one-column table the flow sets the column's width, so it would be measured as one row and the
+            // group sized too short for the rows it wraps into; capping it at the group's width measures it wrapped.
+            group.SizeChanged += (s, e) => speechFlow.MaximumSize = new Size(
+                Math.Max(1, group.DisplayRectangle.Width - table.Padding.Horizontal - speechFlow.Margin.Horizontal), 0);
+            return group;
+        }
+
+        private Control CreateUpdatesGroup()
+        {
+            var group = CreateGroupBox("Updates");
+            var table = CreateTableLayout(1);
+
+            // the running build and how many releases behind it is, filled in once GitHub answers
+            var lblBuild = new Label
+            {
+                Text = "Comparing this build with the releases...",
+                AutoSize = true,
+                Margin = new Padding(3, 3, 3, 6)
+            };
+            table.Controls.Add(lblBuild, 0, 0);
+            Task.Run(() => Utilities.Update.DescribeRunningBuild()).ContinueWith(t =>
+            {
+                if (!lblBuild.IsDisposed)
+                    lblBuild.Text = t.Status == TaskStatus.RanToCompletion
+                        ? t.Result
+                        : "Couldn't compare this build with the releases.";
+            }, TaskScheduler.FromCurrentSynchronizationContext());
+
+            var btnCheckUpdate = new MyButton
+            {
+                Text = "Check for Updates",
+                AutoSize = true
+            };
+            btnCheckUpdate.Click += BtnCheckUpdate_Click;
+            table.Controls.Add(btnCheckUpdate, 0, 1);
+
+            var btnBetaUpdate = new MyButton
+            {
+                Text = "Update to Dev",
+                AutoSize = true
+            };
+            btnBetaUpdate.Click += BtnBetaUpdate_Click;
+            table.Controls.Add(btnBetaUpdate, 0, 2);
+
+            var lnkReleases = new LinkLabel
+            {
+                Text = "Manual downloads (GitHub releases)",
+                AutoSize = true,
+                Margin = new Padding(3, 6, 3, 3)
+            };
+            lnkReleases.LinkClicked += LnkReleases_LinkClicked;
+            table.Controls.Add(lnkReleases, 0, 3);
+
+            // wrap the text to the group's width, as the speech options do
+            group.SizeChanged += (s, e) => lblBuild.MaximumSize = new Size(
+                Math.Max(1, group.DisplayRectangle.Width - table.Padding.Horizontal - lblBuild.Margin.Horizontal), 0);
+
+            group.Controls.Add(table);
+            return group;
+        }
+
+        private void LnkReleases_LinkClicked(object sender, LinkLabelLinkClickedEventArgs e)
+        {
+            try
+            {
+                Process.Start(new ProcessStartInfo("https://github.com/Titan-Dynamics/TitanPlanner/releases")
+                {
+                    UseShellExecute = true
+                });
+            }
+            catch (Exception ex)
+            {
+                CustomMessageBox.Show(ex.ToString(), Strings.ERROR);
+            }
+        }
+
+        private void BtnCheckUpdate_Click(object sender, EventArgs e)
+        {
+            try
+            {
+                if (Program.WindowsStoreApp)
+                {
+                    return;
+                }
+                Utilities.Update.CheckForUpdate(true);
+            }
+            catch (Exception ex)
+            {
+                CustomMessageBox.Show(ex.ToString(), Strings.ERROR);
+            }
+        }
+
+        private void BtnBetaUpdate_Click(object sender, EventArgs e)
+        {
+            try
+            {
+                Utilities.Update.dobeta = true;
+                if (Control.ModifierKeys == Keys.Control)
+                {
+                    Utilities.Update.domaster = true;
+                    CustomMessageBox.Show("This will update to MASTER release");
+                }
+
+                Utilities.Update.DoUpdate();
+            }
+            catch (Exception ex)
+            {
+                CustomMessageBox.Show(ex.ToString(), Strings.ERROR);
+            }
+        }
+
+        private Control CreateTelemetryGroup()
+        {
+            var group = CreateGroupBox(label101.Text);
+            var table = CreateTableLayout(2);
+
+            table.Controls.Add(label102, 0, 0);
+            table.Controls.Add(CMB_rateattitude, 1, 0);
+
+            table.Controls.Add(label103, 0, 1);
+            table.Controls.Add(CMB_rateposition, 1, 1);
+
+            table.Controls.Add(label104, 0, 2);
+            table.Controls.Add(CMB_ratestatus, 1, 2);
+
+            table.Controls.Add(label107, 0, 3);
+            table.Controls.Add(CMB_raterc, 1, 3);
+
+            table.Controls.Add(label33, 0, 4);
+            table.Controls.Add(CMB_ratesensors, 1, 4);
+
+            group.Controls.Add(table);
+            return group;
+        }
+
+        private Control CreateUnitsGroup()
+        {
+            var group = CreateGroupBox("Units & Measurement");
+            var table = CreateTableLayout(2);
+
+            table.Controls.Add(label97, 0, 0);
+            table.Controls.Add(CMB_distunits, 1, 0);
+
+            table.Controls.Add(label98, 0, 1);
+            table.Controls.Add(CMB_speedunits, 1, 1);
+
+            table.Controls.Add(label6, 0, 2);
+            table.Controls.Add(CMB_altunits, 1, 2);
+
+            table.Controls.Add(label99, 0, 3);
+            table.SetColumnSpan(label99, 2);
+
+            group.Controls.Add(table);
+            return group;
+        }
+
+        private Control CreateMapAndDisplayGroup()
+        {
+            var group = CreateGroupBox("Map & Display");
+            var table = CreateTableLayout(3);
+
+            table.Controls.Add(label1, 0, 0);
+            table.Controls.Add(CHK_maprotation, 1, 0);
+            table.SetColumnSpan(CHK_maprotation, 2);
+
+            table.Controls.Add(label2, 0, 1);
+            table.Controls.Add(CHK_disttohomeflightdata, 1, 1);
+            table.SetColumnSpan(CHK_disttohomeflightdata, 2);
+
+            table.Controls.Add(label23, 0, 2);
+            table.Controls.Add(NUM_tracklength, 1, 2);
+            table.SetColumnSpan(NUM_tracklength, 2);
+
+            table.Controls.Add(label11, 0, 3);
+            table.Controls.Add(num_linelength, 1, 3);
+            table.SetColumnSpan(num_linelength, 2);
+
+            table.Controls.Add(label13, 0, 4);
+            table.Controls.Add(CMB_mapCache, 1, 4);
+            table.Controls.Add(BUT_mapCacheDir, 2, 4);
+
+            table.Controls.Add(label9, 0, 5);
+            table.Controls.Add(cmb_secondarydisplaystyle, 1, 5);
+            table.SetColumnSpan(cmb_secondarydisplaystyle, 2);
+
+            table.Controls.Add(label10, 0, 6);
+            var iconFlow = CreateWrapFlow();
+            iconFlow.Controls.Add(chk_displaycog);
+            iconFlow.Controls.Add(chk_displayheading);
+            iconFlow.Controls.Add(chk_displaynavbearing);
+            iconFlow.Controls.Add(chk_displayradius);
+            iconFlow.Controls.Add(chk_displaytarget);
+            iconFlow.Controls.Add(chk_displaytooltip);
+            table.Controls.Add(iconFlow, 1, 6);
+            table.SetColumnSpan(iconFlow, 2);
+
+            var overlaysFlow = CreateWrapFlow();
+            overlaysFlow.Controls.Add(CHK_showairports);
+            overlaysFlow.Controls.Add(chk_shownofly);
+            overlaysFlow.Controls.Add(chk_ADSB);
+            overlaysFlow.Controls.Add(chk_tfr);
+            overlaysFlow.Controls.Add(chk_temp);
+            table.Controls.Add(overlaysFlow, 0, 7);
+            table.SetColumnSpan(overlaysFlow, 3);
+
+            table.Controls.Add(label_customicon, 0, 8);
+            table.Controls.Add(BUT_customicon, 1, 8);
+
+            group.Controls.Add(table);
+            return group;
+        }
+
+        private Control CreateConnectivityGroup()
+        {
+            var group = CreateGroupBox("Connection && Data");
+            var table = CreateTableLayout(3);
+
+            table.Controls.Add(label7, 0, 0);
+            table.Controls.Add(num_gcsid, 1, 0);
+            table.SetColumnSpan(num_gcsid, 2);
+
+            table.Controls.Add(label24, 0, 1);
+            table.Controls.Add(CHK_loadwponconnect, 1, 1);
+            table.SetColumnSpan(CHK_loadwponconnect, 2);
+
+            table.Controls.Add(label108, 0, 2);
+            table.Controls.Add(CHK_resetapmonconnect, 1, 2);
+            table.SetColumnSpan(CHK_resetapmonconnect, 2);
+
+            table.Controls.Add(CHK_rtsresetesp32, 0, 3);
+            table.SetColumnSpan(CHK_rtsresetesp32, 3);
+
+            table.Controls.Add(CHK_autoconnectusb, 0, 4);
+            table.SetColumnSpan(CHK_autoconnectusb, 3);
+
+            table.Controls.Add(CHK_mavdebug, 0, 5);
+            table.SetColumnSpan(CHK_mavdebug, 3);
+
+            table.Controls.Add(chk_norcreceiver, 0, 6);
+            table.SetColumnSpan(chk_norcreceiver, 3);
+
+            txt_log_dir.Width = 260;
+            txt_log_dir.MaximumSize = new Size(500, txt_log_dir.Height);
+            // stretch with the column rather than run into the Browse button when the group is narrower
+            txt_log_dir.Anchor = AnchorStyles.Left | AnchorStyles.Right;
+            table.Controls.Add(label3, 0, 7);
+            table.Controls.Add(txt_log_dir, 1, 7);
+            table.Controls.Add(BUT_logdirbrowse, 2, 7);
+
+            table.Controls.Add(BUT_Joystick, 0, 8);
+            table.SetColumnSpan(BUT_Joystick, 3);
+
+            group.Controls.Add(table);
+            return group;
+        }
 
         // Called every time that this control is made current in the backstage view
         public void Activate()
@@ -138,12 +684,14 @@ namespace MissionPlanner.GCSViews.ConfigurationView
             if (MainV2.cam != null)
             {
                 BUT_videostart.Enabled = false;
-                CHK_hudshow.Checked = FlightData.myhud.hudon;
             }
             else
             {
                 BUT_videostart.Enabled = true;
             }
+
+            // Sync HUD overlay checkbox with saved setting
+            CHK_hudshow.Checked = Settings.Instance.GetBoolean("CHK_hudshow", FlightData.myhud.hudon);
 
             // setup speech states
             SetCheckboxFromConfig("speechenable", CHK_enablespeech);
@@ -154,6 +702,7 @@ namespace MissionPlanner.GCSViews.ConfigurationView
             SetCheckboxFromConfig("speechaltenabled", CHK_speechaltwarning);
             SetCheckboxFromConfig("speecharmenabled", CHK_speecharmdisarm);
             SetCheckboxFromConfig("speechlowspeedenabled", CHK_speechlowspeed);
+            SetCheckboxFromConfig("speechadsbenabled", CHK_speechadsb);
             SetCheckboxFromConfig("beta_updates", CHK_beta);
             SetCheckboxFromConfig("password_protect", CHK_Password);
             SetCheckboxFromConfig("showairports", CHK_showairports);
@@ -190,6 +739,8 @@ namespace MissionPlanner.GCSViews.ConfigurationView
             SetCheckboxFromConfig("CHK_disttohomeflightdata", CHK_disttohomeflightdata);
 
             CHK_AutoParamCommit.Visible = MainV2.DisplayConfiguration.displayParamCommitButton;
+
+            CHK_startFullscreen.Checked = Settings.Instance.GetBoolean("always_fullscreen", true);
 
             //set hud color state
             var hudcolor = Settings.Instance["hudcolor"];
@@ -253,7 +804,43 @@ namespace MissionPlanner.GCSViews.ConfigurationView
             {
             }
 
+            CHK_autoconnectusb.Checked = Settings.Instance.GetBoolean("auto_connect_usb", true);
+
+            EnsureVideoSourcesLoaded();
+
+            UpdateCustomIconUI();
+            LoadConfigProfiles();
+
             startup = false;
+        }
+
+        private void EnsureVideoSourcesLoaded()
+        {
+            if (MainV2.MONO)
+                return;
+
+            try
+            {
+                if (CMB_videosources.Items.Count == 0)
+                {
+                    CMB_videosources_Click(this, null);
+                }
+
+                if (Settings.Instance["video_device"] != null)
+                {
+                    var device = Settings.Instance.GetInt32("video_device");
+                    if (CMB_videosources.Items.Count > device)
+                        CMB_videosources.SelectedIndex = device;
+                }
+
+                if (Settings.Instance["video_options"] != null && CMB_videosources.Text != "" && CMB_videoresolutions.Items.Count > 0)
+                {
+                    CMB_videoresolutions.SelectedIndex = Math.Min(Settings.Instance.GetInt32("video_options"), CMB_videoresolutions.Items.Count - 1);
+                }
+            }
+            catch
+            {
+            }
         }
 
         private void BUT_videostart_Click(object sender, EventArgs e)
@@ -395,6 +982,7 @@ namespace MissionPlanner.GCSViews.ConfigurationView
                 CHK_speechmode.Visible = true;
                 CHK_speecharmdisarm.Visible = true;
                 CHK_speechlowspeed.Visible = true;
+                CHK_speechadsb.Visible = true;
             }
             else
             {
@@ -406,6 +994,7 @@ namespace MissionPlanner.GCSViews.ConfigurationView
                 CHK_speechmode.Visible = false;
                 CHK_speecharmdisarm.Visible = false;
                 CHK_speechlowspeed.Visible = false;
+                CHK_speechadsb.Visible = false;
             }
         }
 
@@ -833,6 +1422,13 @@ namespace MissionPlanner.GCSViews.ConfigurationView
             }
         }
 
+        private void CHK_speechadsb_CheckedChanged(object sender, EventArgs e)
+        {
+            if (startup)
+                return;
+            Settings.Instance["speechadsbenabled"] = ((CheckBox)sender).Checked.ToString();
+        }   
+
         private void BUT_Vario_Click(object sender, EventArgs e)
         {
             if (Vario.run)
@@ -856,6 +1452,10 @@ namespace MissionPlanner.GCSViews.ConfigurationView
             Settings.Instance["beta_updates"] = CHK_beta.Checked.ToString();
 
             MissionPlanner.Utilities.Update.dobeta = CHK_beta.Checked;
+
+            // turned on by the user (not loaded from settings): offer the development build now
+            if (!startup && CHK_beta.Checked)
+                BtnCheckUpdate_Click(sender, e);
         }
 
         private void CHK_Password_CheckedChanged(object sender, EventArgs e)
@@ -929,15 +1529,13 @@ namespace MissionPlanner.GCSViews.ConfigurationView
 
             if (((CheckBox)sender).Checked)
             {
-                var server = "https://api.adsb.lol/"; // default to adsb.lol
-                if (Settings.Instance["adsbserver"] != null)
-                    server = Settings.Instance["adsbserver"];
-                if (DialogResult.Cancel == InputBox.Show("ADSB Server", "Server IP or API base URL (see https://ardupilot.org/planner/docs/common-adsb.html)", ref server))
+                var server = adsb.MigrateServer(Settings.Instance["adsbserverv2"] ?? Settings.Instance["adsbserver"]) ?? adsb.DefaultServer;
+                if (DialogResult.Cancel == InputBox.Show("ADSB Server", "Server IP or API base URL (see https://ardupilot.org/planner/docs/common-adsb.html)\nDefault: live data from adsb.fi (https://adsb.fi), for personal, non-commercial use", ref server))
                     return;
                 // Strip ending slash off server
                 if (server.EndsWith("/"))
                     server = server.Substring(0, server.Length - 1);
-                Settings.Instance["adsbserver"] = server;
+                Settings.Instance["adsbserverv2"] = server;
 
                 // if server isn't an HTTP(S) URL, assume TCP and ask for a port
                 if (!server.StartsWith("http", StringComparison.InvariantCultureIgnoreCase))
@@ -1149,13 +1747,13 @@ namespace MissionPlanner.GCSViews.ConfigurationView
             if (Enum.TryParse(cmb_secondarydisplaystyle.Text,
                               out Maps.GMapMarkerBase.InactiveDisplayStyleEnum result))
             {
-                Settings.Instance["GMapMarkerBase_InactiveDisplayStyle"] = cmb_secondarydisplaystyle.Text;
+                Settings.Instance["GMapMarkerBase_InactiveStyle"] = cmb_secondarydisplaystyle.Text;
                 Maps.GMapMarkerBase.InactiveDisplayStyle = result;
             }
             else
             {
-                Settings.Instance["GMapMarkerBase_InactiveDisplayStyle"] = Maps.GMapMarkerBase.InactiveDisplayStyleEnum.Normal.ToString();
-                Maps.GMapMarkerBase.InactiveDisplayStyle = Maps.GMapMarkerBase.InactiveDisplayStyleEnum.Normal;
+                Settings.Instance["GMapMarkerBase_InactiveStyle"] = Maps.GMapMarkerBase.InactiveDisplayStyleEnum.Transparent.ToString();
+                Maps.GMapMarkerBase.InactiveDisplayStyle = Maps.GMapMarkerBase.InactiveDisplayStyleEnum.Transparent;
             }
         }
 
@@ -1189,6 +1787,168 @@ namespace MissionPlanner.GCSViews.ConfigurationView
             }
             catch (Exception)
             {
+            }
+        }
+
+        private void CHK_autoconnectusb_CheckedChanged(object sender, EventArgs e)
+        {
+            if (startup)
+                return;
+            Settings.Instance["auto_connect_usb"] = CHK_autoconnectusb.Checked.ToString();
+            MainV2.instance?.SetAutoConnectUSB(CHK_autoconnectusb.Checked);
+        }
+
+        private void CHK_startFullscreen_CheckedChanged(object sender, EventArgs e)
+        {
+            if (startup)
+                return;
+            Settings.Instance["always_fullscreen"] = CHK_startFullscreen.Checked.ToString();
+        }
+
+        private void BUT_customicon_Click(object sender, EventArgs e)
+        {
+            var customIconPath = Settings.Instance["custom_aircraft_icon"];
+            bool hasCustomIcon = !string.IsNullOrEmpty(customIconPath);
+
+            if (hasCustomIcon)
+            {
+                // Reset - clear the setting
+                Settings.Instance["custom_aircraft_icon"] = null;
+                GMapMarkerBase.ClearCustomIcon();
+                UpdateCustomIconUI();
+            }
+            else
+            {
+                // Set - open file dialog
+                var ofd = new OpenFileDialog();
+                ofd.Filter = "Image Files (*.png;*.jpg;*.jpeg;*.bmp)|*.png;*.jpg;*.jpeg;*.bmp";
+                ofd.Title = "Select Custom Aircraft Icon";
+
+                if (ofd.ShowDialog(MainV2.instance) == DialogResult.OK)
+                {
+                    Settings.Instance["custom_aircraft_icon"] = ofd.FileName;
+                    if (GMapMarkerBase.LoadCustomIcon())
+                    {
+                        UpdateCustomIconUI();
+                    }
+                    else
+                    {
+                        Settings.Instance["custom_aircraft_icon"] = null;
+                    }
+                }
+            }
+        }
+
+        private void UpdateCustomIconUI()
+        {
+            try
+            {
+                var customIconPath = Settings.Instance["custom_aircraft_icon"];
+                if (!string.IsNullOrEmpty(customIconPath))
+                {
+                    BUT_customicon.Text = Path.GetFileName(customIconPath);
+                }
+                else
+                {
+                    BUT_customicon.Text = "Set";
+                }
+            }
+            catch
+            {
+                BUT_customicon.Text = "Set";
+            }
+        }
+
+        private void LoadConfigProfiles()
+        {
+            try
+            {
+                CMB_configprofile.Items.Clear();
+                var configs = Settings.GetAvailableConfigs();
+                foreach (var config in configs)
+                {
+                    CMB_configprofile.Items.Add(config);
+                }
+
+                // Select current config
+                var currentConfig = Settings.CurrentConfigName;
+                var index = CMB_configprofile.Items.IndexOf(currentConfig);
+                if (index >= 0)
+                {
+                    CMB_configprofile.SelectedIndex = index;
+                }
+                else if (CMB_configprofile.Items.Count > 0)
+                {
+                    CMB_configprofile.SelectedIndex = 0;
+                }
+            }
+            catch { }
+        }
+
+        private void CMB_configprofile_SelectedIndexChanged(object sender, EventArgs e)
+        {
+            if (startup)
+                return;
+
+            var selectedConfig = CMB_configprofile.SelectedItem?.ToString();
+            if (string.IsNullOrEmpty(selectedConfig))
+                return;
+
+            if (selectedConfig != Settings.CurrentConfigName)
+            {
+                // Save current config first
+                Settings.Instance.Save();
+
+                // Load the selected config
+                if (Settings.Instance.LoadConfig(selectedConfig))
+                {
+                    // Apply the theme from the loaded config
+                    var themeName = Settings.Instance["theme"];
+                    if (!string.IsNullOrEmpty(themeName))
+                    {
+                        ThemeManager.LoadTheme(themeName);
+                        ThemeManager.ApplyThemeTo(MainV2.instance);
+                    }
+
+                    // Reload ConfigPlanner to reflect new settings
+                    startup = true;
+                    Visible = false;
+                    SuspendLayout();
+                    BuildLayout();
+                    ResumeLayout(true);
+                    // Apply theme to the newly created controls
+                    ThemeManager.ApplyThemeTo(this);
+                    Visible = true;
+                    startup = false;
+                }
+            }
+        }
+
+        private void BUT_saveconfig_Click(object sender, EventArgs e)
+        {
+            var newName = TXT_newconfigname.Text.Trim();
+
+            if (string.IsNullOrEmpty(newName))
+            {
+                CustomMessageBox.Show("Please enter a configuration name.", "Save Configuration");
+                return;
+            }
+
+            if (!Settings.IsValidConfigName(newName))
+            {
+                CustomMessageBox.Show("Configuration name can only contain letters (A-Z), numbers (0-9), and underscores.", "Save Configuration");
+                return;
+            }
+
+            if (Settings.Instance.SaveConfigAs(newName))
+            {
+                TXT_newconfigname.Text = "";
+                LoadConfigProfiles();
+                CustomMessageBox.Show($"Configuration saved as '{newName}'.", "Save Configuration");
+            }
+            else
+            {
+                CustomMessageBox.Show("Failed to save configuration.", "Save Configuration");
             }
         }
     }

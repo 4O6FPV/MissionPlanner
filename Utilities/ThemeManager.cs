@@ -8,6 +8,7 @@ using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 using System.Collections.Generic;
 using System.Xml.Serialization;
@@ -63,7 +64,7 @@ namespace MissionPlanner.Utilities
         {
             iconSet = IconSet.BurnKermitIconSet;
             terminalTheming = true;
-            strThemeName = "BurntKermit.mpsystheme";
+            strThemeName = "titandynamics.mpsystheme";
 
             colors.Add("Background", Color.FromArgb(0x26, 0x27, 0x28), "BGColor");						// This changes the colour of the main menu background
             colors.Add("Control Background", Color.FromArgb(0x43, 0x44, 0x45), "ControlBGColor");		// This changes the colour of the sub menu backgrounds
@@ -120,13 +121,13 @@ namespace MissionPlanner.Utilities
                 switch (iconSet)
                 {
                     case IconSet.BurnKermitIconSet:
-                        MainV2.instance.switchicons(new MainV2.burntkermitmenuicons());
+                        MainV2.instance.switchicons(new MainV2.burntkermitmenuicons(), true);
                         break;
                     case IconSet.HighContrastIconSet:
-                        MainV2.instance.switchicons(new MainV2.highcontrastmenuicons());
+                        MainV2.instance.switchicons(new MainV2.highcontrastmenuicons(), true);
                         break;
-                    default:                                                            
-                        MainV2.instance.switchicons(new MainV2.burntkermitmenuicons());     //Fall back to BurntKermit
+                    default:
+                        MainV2.instance.switchicons(new MainV2.burntkermitmenuicons(), true);     //Fall back to BurntKermit
                         break;
                 }
             }
@@ -141,6 +142,7 @@ namespace MissionPlanner.Utilities
                 GCSViews.FlightData.myhud.skyColor1 = ThemeManager.HudSkyTop;
                 GCSViews.FlightData.myhud.skyColor2 = ThemeManager.HudSkyBot;
                 GCSViews.FlightData.myhud.hudcolor = ThemeManager.HudText;
+                GCSViews.FlightData.myhud.targetHeadingColor = ThemeManager.ButBG;
             }
         }
     }
@@ -187,16 +189,145 @@ namespace MissionPlanner.Utilities
         public static Color BSVButtonAreaBGColor;
         public static Color UnselectedTextColour;
         public static Color HorizontalPBValueColor;
-        public static Color HudText;
-        public static Color HudGroundTop;
-        public static Color HudGroundBot;
-        public static Color HudSkyTop;
-        public static Color HudSkyBot;
+        public static Color HudText = Color.LightGray;
+        public static Color HudGroundTop = Color.FromArgb(0x9b, 0xb8, 0x24);
+        public static Color HudGroundBot = Color.FromArgb(0x41, 0x4f, 0x07);
+        public static Color HudSkyTop = Color.Blue;
+        public static Color HudSkyBot = Color.LightBlue;
 
         public static ThemeColorTable thmColor;
 
         public static List<String> ThemeNames;
 
+        [DllImport("user32.dll")]
+        private static extern bool DestroyIcon(IntPtr handle);
+
+        private static Image _formIconSource;
+        private static Icon _formIcon;
+
+        /// <summary>
+        /// The window icon made from <see cref="Program.IconFile"/>, created once and shared by every form.
+        /// Bitmap.GetHicon makes a GDI icon handle that Icon.FromHandle does not own, so making one each time a form
+        /// was themed leaked handles; the EKF window, themed ten times a second, ran the process out of GDI handles
+        /// after a few minutes ("A generic error occurred in GDI+", issue #31).
+        /// </summary>
+        public static Icon FormIcon
+        {
+            get
+            {
+                var source = Program.IconFile as Bitmap;
+                if (source == null)
+                    return null;
+
+                if (!ReferenceEquals(source, _formIconSource))
+                {
+                    IntPtr handle = source.GetHicon();
+                    try
+                    {
+                        // The clone owns a copy of the icon, so the handle can be freed straight away.
+                        using (var borrowed = Icon.FromHandle(handle))
+                            _formIcon = (Icon)borrowed.Clone();
+                    }
+                    finally
+                    {
+                        DestroyIcon(handle);
+                    }
+
+                    _formIconSource = source;
+                }
+
+                return _formIcon;
+            }
+        }
+
+        #region Windows Dark Mode Title Bar Support
+
+        // Windows API for dark mode title bar (Windows 10 build 17763+ / Windows 11)
+        [DllImport("dwmapi.dll", PreserveSig = true)]
+        private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+        private const int DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1 = 19;
+        private const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
+
+        /// <summary>
+        /// Determines if the current theme is a dark theme based on background color luminance
+        /// </summary>
+        public static bool IsDarkTheme
+        {
+            get
+            {
+                // Calculate perceived luminance using the formula for relative luminance
+                // A value below 128 is considered dark
+                double luminance = 0.299 * BGColor.R + 0.587 * BGColor.G + 0.114 * BGColor.B;
+                return luminance < 128;
+            }
+        }
+
+        /// <summary>
+        /// Applies Windows dark mode to a form's title bar if using a dark theme.
+        /// Only works on Windows 10 build 17763+ and Windows 11.
+        /// If the handle is not yet created, it will be applied when the handle is created.
+        /// </summary>
+        /// <param name="form">The form to apply dark mode to</param>
+        public static void ApplyDarkModeToTitleBar(Form form)
+        {
+            if (form == null || form.IsDisposed)
+                return;
+
+            // Only apply on Windows platform
+            if (Environment.OSVersion.Platform != PlatformID.Win32NT)
+                return;
+
+            // If handle isn't created yet, hook into HandleCreated event
+            if (!form.IsHandleCreated)
+            {
+                form.HandleCreated += Form_HandleCreated;
+                return;
+            }
+
+            ApplyDarkModeToTitleBarInternal(form);
+        }
+
+        /// <summary>
+        /// Event handler for forms whose handle wasn't created when ApplyDarkModeToTitleBar was called
+        /// </summary>
+        private static void Form_HandleCreated(object sender, EventArgs e)
+        {
+            if (sender is Form form)
+            {
+                form.HandleCreated -= Form_HandleCreated;
+                ApplyDarkModeToTitleBarInternal(form);
+            }
+        }
+
+        /// <summary>
+        /// Internal method that actually applies the dark mode attribute to the window
+        /// </summary>
+        private static void ApplyDarkModeToTitleBarInternal(Form form)
+        {
+            if (form == null || form.IsDisposed || !form.IsHandleCreated)
+                return;
+
+            try
+            {
+                int useDarkMode = IsDarkTheme ? 1 : 0;
+
+                // Try the newer attribute first (Windows 10 20H1+), then fall back to older one
+                int result = DwmSetWindowAttribute(form.Handle, DWMWA_USE_IMMERSIVE_DARK_MODE, ref useDarkMode, sizeof(int));
+
+                if (result != 0)
+                {
+                    // Fall back to the older attribute for Windows 10 versions before 20H1
+                    DwmSetWindowAttribute(form.Handle, DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1, ref useDarkMode, sizeof(int));
+                }
+            }
+            catch (Exception ex)
+            {
+                log.Debug("Failed to apply dark mode to title bar: " + ex.Message);
+            }
+        }
+
+        #endregion
 
 
         public static void GetThemesList()
@@ -295,6 +426,68 @@ namespace MissionPlanner.Utilities
             new ThemeEditor().ShowDialog();
         }
 
+        /// <summary>
+        /// Recolors non-transparent, non-white pixels in an image to the theme's accent color (BannerColor2).
+        /// Used for theming menu icons.
+        /// </summary>
+        /// <param name="original">The original image to recolor</param>
+        /// <returns>A new image with accent pixels recolored to BannerColor2</returns>
+        public static Image RecolorMenuIcon(Image original, int targetSize = 32)
+        {
+            if (original == null)
+                return null;
+
+            // Determine if theme is light based on background color brightness
+            int bgBrightness = (BGColor.R + BGColor.G + BGColor.B) / 3;
+            bool isLightTheme = bgBrightness > 128;
+
+            // First, scale the image with high-quality anti-aliasing
+            Bitmap scaled = new Bitmap(targetSize, targetSize, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            using (Graphics g = Graphics.FromImage(scaled))
+            {
+                g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.HighQuality;
+                g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+                g.CompositingQuality = System.Drawing.Drawing2D.CompositingQuality.HighQuality;
+                g.DrawImage(original, 0, 0, targetSize, targetSize);
+            }
+
+            // Now recolor the scaled image
+            Bitmap result = new Bitmap(targetSize, targetSize, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+
+            for (int y = 0; y < scaled.Height; y++)
+            {
+                for (int x = 0; x < scaled.Width; x++)
+                {
+                    Color pixel = scaled.GetPixel(x, y);
+
+                    // Skip transparent pixels
+                    if (pixel.A == 0)
+                    {
+                        result.SetPixel(x, y, pixel);
+                        continue;
+                    }
+
+                    // Handle white/near-white pixels (R, G, B all > 240)
+                    if (pixel.R > 240 && pixel.G > 240 && pixel.B > 240)
+                    {
+                        // On light themes, make white pixels black for visibility
+                        if (isLightTheme)
+                            result.SetPixel(x, y, Color.FromArgb(pixel.A, 0, 0, 0));
+                        else
+                            result.SetPixel(x, y, pixel);
+                        continue;
+                    }
+
+                    // Recolor to BannerColor2, preserving alpha
+                    result.SetPixel(x, y, Color.FromArgb(pixel.A, BannerColor2.R, BannerColor2.G, BannerColor2.B));
+                }
+            }
+
+            scaled.Dispose();
+            return result;
+        }
+
         public static void ApplyThemeTo(object control)
         {
             if (control is Control)
@@ -302,7 +495,24 @@ namespace MissionPlanner.Utilities
         }
 
         /// <summary>
-        /// Will recursively apply the current theme to 'control' unless the control has the 
+        /// Styles a button that should not draw the eye, such as a destructive one, on the page's background with the
+        /// page's text colour and the button border. ApplyThemeTo leaves it alone (IgnoreTheme).
+        /// </summary>
+        public static void ApplyPlainButtonTheme(MyButton but)
+        {
+            but.IgnoreTheme = true;
+            but.BGGradTop = BGColor;
+            but.BGGradBot = BGColor;
+            but.TextColor = TextColor;
+            but.TextColorNotEnabled = ButtonTextColorNotEnabled;
+            but.Outline = ButBorder;
+            but.ColorMouseDown = ColorMouseDown;
+            but.ColorMouseOver = ColorMouseOver;
+            but.ColorNotEnabled = ColorNotEnabled;
+        }
+
+        /// <summary>
+        /// Will recursively apply the current theme to 'control' unless the control has the
         /// PreventTheming attribute
         /// </summary>
         /// <param name="control"></param>
@@ -315,6 +525,14 @@ namespace MissionPlanner.Utilities
                 return;
 
             ApplyTheme(control, 0);
+
+            // Apply Windows dark mode and icon to title bar if this is a form
+            if (control is Form form)
+            {
+                ApplyDarkModeToTitleBar(form);
+                if (Program.IconFile != null)
+                    form.Icon = FormIcon;
+            }
         }
 
 
@@ -807,15 +1025,18 @@ mc:Ignorable=""d""
             {
                 if (ctl.GetType() == typeof(Panel))
                 {
-                    ctl.BackColor = BGColor;
-                    ctl.ForeColor = TextColor;
+                    if (ctl.Tag?.ToString() != "IgnoreTheme")
+                    {
+                        ctl.BackColor = BGColor;
+                        ctl.ForeColor = TextColor;
+                    }
                 }
                 else if (ctl.GetType() == typeof(GroupBox))
                 {
                     ctl.BackColor = BGColor;
                     ctl.ForeColor = TextColor;
                 }
-                else if (ctl.GetType() == typeof(TreeView))
+                else if (ctl is TreeView)
                 {
                     ctl.BackColor = BGColor;
                     ctl.ForeColor = TextColor;
@@ -848,16 +1069,19 @@ mc:Ignorable=""d""
                 else if (ctl.GetType() == typeof(MyButton))
                 {
                     Controls.MyButton but = (MyButton)ctl;
-                    but.BGGradTop = ButBG;
-                    try
+                    if (!but.IgnoreTheme)
                     {
-                        but.BGGradBot = Color.FromArgb(ButBG.ToArgb() - 0x333333);
+                        but.BGGradTop = ButBG;
+                        try
+                        {
+                            but.BGGradBot = Color.FromArgb(ButBG.ToArgb() - 0x333333);
+                        }
+                        catch
+                        {
+                        }
+                        but.TextColor = TextColor;
+                        but.Outline = ButBorder;
                     }
-                    catch
-                    {
-                    }
-                    but.TextColor = TextColor;
-                    but.Outline = ButBorder;
                 }
                 else if (ctl.GetType() == typeof(TextBox))
                 {
@@ -933,7 +1157,7 @@ mc:Ignorable=""d""
                     ctl.BackColor = BGColor;
                     ctl.ForeColor = TextColor;
                     if (Program.IconFile != null)
-                        ((Form)ctl).Icon = Icon.FromHandle(((Bitmap)Program.IconFile).GetHicon());
+                        ((Form)ctl).Icon = FormIcon;
                 }
                 else if (ctl.GetType() == typeof(RichTextBox))
                 {
@@ -954,11 +1178,11 @@ mc:Ignorable=""d""
                         txtr.BorderStyle = BorderStyle.None;
                     }
                 }
-                else if (ctl.GetType() == typeof(CheckedListBox))
+                else if (ctl.GetType() == typeof(CheckedListBox) || ctl.GetType() == typeof(ListBox))
                 {
                     ctl.BackColor = ControlBGColor;
                     ctl.ForeColor = TextColor;
-                    CheckedListBox txtr = (CheckedListBox)ctl;
+                    var txtr = ctl as ListBox;
                     txtr.BorderStyle = BorderStyle.None;
                 }
                 else if (ctl.GetType() == typeof(TabPage))
@@ -1051,6 +1275,19 @@ mc:Ignorable=""d""
                     ((MyProgressBar)ctl).BGGradBot = ControlBGColor;
                     ((MyProgressBar)ctl).BGGradTop = BGColor;
                 }
+                else if (ctl.GetType() == typeof(PropertyGrid))
+                {
+                    ctl.BackColor = BGColor;
+                    ctl.ForeColor = TextColor;
+                    var pg = ctl as PropertyGrid;
+                    pg.LineColor = BGColor;
+                    pg.ViewBackColor = ControlBGColor;
+                    pg.ViewForeColor = TextColor;
+                    pg.HelpBackColor = BGColor;
+                    pg.HelpForeColor = TextColor;
+                    pg.CategorySplitterColor = BGColor;
+                    pg.CategoryForeColor = TextColor;
+                }
 
                 if (ctl.Controls.Count > 0)
                     ApplyCustomTheme(ctl, 1);
@@ -1080,6 +1317,11 @@ mc:Ignorable=""d""
                     Color mix = Color.FromArgb(ThemeManager.BGColor.ToArgb() ^ 0xffffff);
 
                     Controls.QuickView but = (QuickView)ctl;
+                    // Don't change the color if there is a defined color already in settings
+                    if (Settings.Instance[but.Name+"_color"] != null && Settings.Instance[but.Name+"_color"] != "default")
+                    {
+                        continue;
+                    }
                     if (but.Name == "quickView6")
                     {
                         but.numberColor = Color.FromArgb((0 + mix.R) / 2, (255 + mix.G) / 2, (252 + mix.B) / 2);
@@ -1107,7 +1349,7 @@ mc:Ignorable=""d""
                     but.numberColorBackup = but.numberColor;
                     //return;  //return removed to process all quickView controls
                 }
-                else if (ctl.GetType() == typeof(TreeView))
+                else if (ctl is TreeView)
                 {
                     ctl.BackColor = BGColor;
                     ctl.ForeColor = TextColor;
@@ -1129,8 +1371,11 @@ mc:Ignorable=""d""
                 }
                 else if (ctl.GetType() == typeof(Panel))
                 {
-                    ctl.BackColor = BGColor;
-                    ctl.ForeColor = TextColor;
+                    if (ctl.Tag?.ToString() != "IgnoreTheme")
+                    {
+                        ctl.BackColor = BGColor;
+                        ctl.ForeColor = TextColor;
+                    }
                 }
                 else if (ctl.GetType() == typeof(GroupBox))
                 {
@@ -1149,14 +1394,17 @@ mc:Ignorable=""d""
                 }
                 else if (ctl is MyButton but)
                 {
-                    but.BGGradTop = ButBG;
-                    but.BGGradBot = ButBGBot;
-                    but.TextColor = ButtonTextColor;
-                    but.TextColorNotEnabled = ButtonTextColorNotEnabled;
-                    but.Outline = ButBorder;
-                    but.ColorMouseDown = ColorMouseDown;        //sets the colour of buttons for different situations
-                    but.ColorMouseOver = ColorMouseOver;
-                    but.ColorNotEnabled = ColorNotEnabled;
+                    if (!but.IgnoreTheme)
+                    {
+                        but.BGGradTop = ButBG;
+                        but.BGGradBot = ButBGBot;
+                        but.TextColor = ButtonTextColor;
+                        but.TextColorNotEnabled = ButtonTextColorNotEnabled;
+                        but.Outline = ButBorder;
+                        but.ColorMouseDown = ColorMouseDown;
+                        but.ColorMouseOver = ColorMouseOver;
+                        but.ColorNotEnabled = ColorNotEnabled;
+                    }
                 }
                 else if (ctl.GetType() == typeof(TextBox))
                 {
@@ -1237,7 +1485,7 @@ mc:Ignorable=""d""
                     ctl.BackColor = BGColor;
                     ctl.ForeColor = TextColor;
                     if (Program.IconFile != null)
-                        ((Form)ctl).Icon = Icon.FromHandle(((Bitmap)Program.IconFile).GetHicon());
+                        ((Form)ctl).Icon = FormIcon;
                 }
                 else if (ctl.GetType() == typeof(RichTextBox))
                 {
@@ -1256,11 +1504,11 @@ mc:Ignorable=""d""
                         txtr.BackColor = ControlBGColor;
                     }
                 }
-                else if (ctl.GetType() == typeof(CheckedListBox))
+                else if (ctl.GetType() == typeof(CheckedListBox) || ctl.GetType() == typeof(ListBox))
                 {
                     ctl.BackColor = ControlBGColor;
                     ctl.ForeColor = TextColor;
-                    CheckedListBox txtr = (CheckedListBox)ctl;
+                    var txtr = ctl as ListBox;
                     txtr.BorderStyle = BorderStyle.None;
                 }
                 else if (ctl.GetType() == typeof(TabPage))

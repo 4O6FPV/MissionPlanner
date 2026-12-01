@@ -38,15 +38,124 @@ using UnauthorizedAccessException = System.UnauthorizedAccessException;
 
 namespace MissionPlanner.GCSViews
 {
+    [KeyboardShortcutScope("FLY screen", 1)]
     public partial class FlightData : MyUserControl, IActivate, IDeactivate
     {
         public static FlightData instance;
         public static GMapOverlay kmlpolygons;
         public static HUD myhud;
         public static readonly GStreamer hudGStreamer = new GStreamer();
+        private static System.Threading.Thread _hudGStreamerThread = null;
+        private static bool _hudGStreamerFirstFrame = false;
+
+        /// <summary>
+        /// Starts the HUD GStreamer with the given pipeline, showing a loading indicator.
+        /// Ignores calls if GStreamer is already starting or running.
+        /// </summary>
+        /// <returns>The GStreamer background thread, or null if already starting/running</returns>
+        public static System.Threading.Thread StartHudGStreamer(string pipeline)
+        {
+            // Ignore if already starting or running
+            if (_hudGStreamerThread != null && _hudGStreamerThread.IsAlive)
+                return null;
+
+            // a stopped stream still finishing ends first, so its clearing of the HUD can't land after this
+            hudGStreamer.Stop();
+
+            // Show loading state on HUD immediately, fitted to the current aspect ratio
+            myhud.bgimage = CreateFittedNoVideoImage();
+            _hudGStreamerFirstFrame = true;
+
+            _hudGStreamerThread = hudGStreamer.Start(pipeline);
+            return _hudGStreamerThread;
+        }
+
+        /// <summary>
+        /// Called on the stream's thread when a new frame arrives. On first frame, triggers resize to fix aspect ratio
+        /// (which the HUD does on the UI thread).
+        /// </summary>
+        public static void OnHudGStreamerNewFrame()
+        {
+            if (_hudGStreamerFirstFrame)
+            {
+                _hudGStreamerFirstFrame = false;
+                myhud.doResize();
+            }
+        }
+
+        /// <summary>
+        /// Creates a no_video image fitted to the HUD's current aspect ratio.
+        /// </summary>
+        private static System.Drawing.Image CreateFittedNoVideoImage()
+        {
+            var source = global::MissionPlanner.Properties.Resources.no_video;
+
+            // Determine target aspect ratio based on HUD setting
+            float targetAspect = myhud.SixteenXNine ? 16f / 9f : 4f / 3f;
+
+            // Use HUD width as base, calculate height for target aspect ratio
+            int targetWidth = myhud.Width > 0 ? myhud.Width : 640;
+            int targetHeight = (int)(targetWidth / targetAspect);
+
+            var result = new System.Drawing.Bitmap(targetWidth, targetHeight);
+            using (var g = System.Drawing.Graphics.FromImage(result))
+            {
+                // Fill with black background
+                g.Clear(System.Drawing.Color.Black);
+
+                // Calculate zoom-crop-fit (cover) dimensions
+                float sourceAspect = (float)source.Width / source.Height;
+                int drawWidth, drawHeight, drawX, drawY;
+
+                if (sourceAspect > targetAspect)
+                {
+                    // Source is wider - fit height, crop width
+                    drawHeight = targetHeight;
+                    drawWidth = (int)(targetHeight * sourceAspect);
+                    drawX = (targetWidth - drawWidth) / 2;
+                    drawY = 0;
+                }
+                else
+                {
+                    // Source is taller - fit width, crop height
+                    drawWidth = targetWidth;
+                    drawHeight = (int)(targetWidth / sourceAspect);
+                    drawX = 0;
+                    drawY = (targetHeight - drawHeight) / 2;
+                }
+
+                g.DrawImage(source, drawX, drawY, drawWidth, drawHeight);
+            }
+
+            return result;
+        }
+
+        /// <summary>
+        /// Returns true if HUD GStreamer is currently starting or running.
+        /// </summary>
+        public static bool IsHudGStreamerRunning => _hudGStreamerThread != null && _hudGStreamerThread.IsAlive;
+
+        /// <summary>
+        /// Stops the HUD GStreamer and clears the background image.
+        /// </summary>
+        public static void StopHudGStreamer()
+        {
+            _hudGStreamerFirstFrame = false;
+
+            // Stops at once, without waiting for the stream's thread to end: it shows no more frames, and a later
+            // Start waits for it. Stopping from a background task instead could land after that Start and stop it.
+            hudGStreamer.RequestStop();
+            _hudGStreamerThread = null;
+            myhud.bgimage = null;
+        }
         public static myGMAP mymap;
         public static bool threadrun;
         public SplitContainer MainHcopy;
+        private SplitterPanel MapPanel => splitContainer1.Panel1;
+        private SplitContainer map3DSplitContainer;
+        private Control MapContentPanel => map3DSplitContainer?.Panel1 ?? (Control)MapPanel;
+        private Panel map3DHost;
+        private Map3D map3DControl;
         internal static GMapOverlay geofence;
         internal static GMapOverlay photosoverlay;
         internal static GMapOverlay poioverlay = new GMapOverlay("POI");
@@ -60,6 +169,28 @@ namespace MissionPlanner.GCSViews
 
         //The file path of the selected script
         internal string selectedscript = "";
+
+        // Double-click fly to here feature
+        private bool _doubleClickFlyToHereEnabled = true;
+
+        // Track param count to detect when params are loaded
+        private int _lastParamCount = 0;
+
+        // Map scale bar and zoom buttons
+        private Controls.MapScaleBar _mapScaleBar;
+        private bool _zoomInHover;
+        // the (i) in the map's bottom-right corner that shows the legend of the vehicle's lines
+        private readonly Controls.MapLegendButton _legendButton = new Controls.MapLegendButton();
+
+        // Autopan eases the map towards the vehicle every frame (AutoPanTick) while it is on.
+        private readonly System.Windows.Forms.Timer _autoPanTimer = new System.Windows.Forms.Timer { Interval = 15 };
+        private readonly Stopwatch _autoPanClock = new Stopwatch();
+        // the last position fix and how old it is, to carry the target along between fixes
+        private PointLatLng _autoPanFix;
+        private readonly Stopwatch _autoPanFixAge = new Stopwatch();
+        // what OffsetMap left over below a whole pixel, applied with the next offset
+        private double _offsetCarryX, _offsetCarryY;
+        private bool _zoomOutHover;
 
         private static readonly ILog log = LogManager.GetLogger(MethodBase.GetCurrentMethod().DeclaringType);
         AviWriter aviwriter;
@@ -137,8 +268,6 @@ namespace MissionPlanner.GCSViews
         double LogPlayBackSpeed = 1.0;
         GMapMarker marker;
 
-        int messagecount;
-
         //whether or not the output console has already started
         bool outputwindowstarted;
 
@@ -163,10 +292,14 @@ namespace MissionPlanner.GCSViews
         public readonly List<TabPage> TabListOriginal = new List<TabPage>();
         public Dictionary<string,bool> TabListDisplay = new Dictionary<string, bool>();
 
-        //List for setting colors of quick tab numbers
-        List<Color> listQuickView = new List<Color>();
-        //works well for dark background
+        // Default colors for QuickView items (used when no color specified in CSV)
         Color[] colorsForDefaultQuickView = new Color[] { Color.Blue, Color.Yellow, Color.Pink, Color.LimeGreen, Color.Orange, Color.Aqua, Color.LightCoral, Color.LightSteelBlue, Color.DarkKhaki, Color.LightYellow, Color.Violet, Color.YellowGreen, Color.OrangeRed, Color.Tomato, Color.Teal, Color.CornflowerBlue };
+
+        // Drag and drop for QuickView rearrangement
+        private QuickView _draggedQuickView = null;
+        private Point _dragStartPoint;
+        private Form _dragPreviewForm = null;
+        private System.Windows.Forms.Timer _dragPreviewTimer = null;
 
         Thread thisthread;
 
@@ -242,22 +375,175 @@ namespace MissionPlanner.GCSViews
         private bool transponderNeverConnected = true;
         private bool linuxActionLayoutConfigured;
 
+        // Themed tab strip to replace the TabControl
+        private Controls.ThemedTabStrip _themedTabStrip;
+
+        // Status tab control
+        private Controls.StatusControl _statusControl;
+
+        private CheckBox CB_3dmap;
+
+        // Split ratio persistence
+        private const double MinSplitRatio = 0.2;
+        private const string SettingsKeyMainH = "Split.MainH";
+        private const string SettingsKeySubMainLeft = "Split.SubMainLeft";
+        private const string SettingsKeyMapBottom = "Split.MapBottom";
+        private const string SettingsKeyTuningParams = "Split.TuningParams";
+
+        private void MoveMapControlsAboveTuning()
+        {
+            splitContainer1.Panel2.Resize -= splitContainer1_Panel2_Resize;
+            MapPanel.Resize -= splitContainer1_Panel2_Resize;
+
+            var mapControls = splitContainer1.Panel2.Controls.Cast<Control>().ToList();
+
+            MapPanel.Controls.Clear();
+            splitContainer1.Panel2.Controls.Clear();
+
+            // Move tuning container to the bottom panel
+            splitContainer1.Panel1.Controls.Clear();
+            splitContainer1.Panel2.Controls.Add(splitContainer2);
+
+            map3DSplitContainer = new SplitContainer
+            {
+                Dock = DockStyle.Fill,
+                Orientation = Orientation.Horizontal,
+                FixedPanel = FixedPanel.Panel2,
+                Panel2Collapsed = true,
+                SplitterWidth = 4,
+                Name = "map3DSplitContainer"
+            };
+
+            MapPanel.Controls.Add(map3DSplitContainer);
+            map3DSplitContainer.BringToFront();
+
+            foreach (var control in mapControls)
+            {
+                map3DSplitContainer.Panel1.Controls.Add(control);
+            }
+
+            map3DSplitContainer.Panel1.ContextMenuStrip = contextMenuStripMap;
+            MapPanel.ContextMenuStrip = null;
+            splitContainer1.Panel2.ContextMenuStrip = null;
+
+            map3DSplitContainer.Panel1.Resize += splitContainer1_Panel2_Resize;
+
+            // Host for 3D map in the bottom area (shared with params/tuning)
+            map3DHost = new Panel { Dock = DockStyle.Fill, Visible = false, Name = "map3DHost" };
+            splitContainer2.Panel2.Controls.Add(map3DHost);
+        }
+
+        private void Add3DMapCheckbox()
+        {
+            CB_3dmap = new CheckBox
+            {
+                Text = "3D Map",
+                AutoSize = true
+            };
+            CB_3dmap.CheckedChanged += CB_3dmap_CheckedChanged;
+
+            panel1.Controls.Add(CB_3dmap);
+            Position3DMapCheckbox();
+            panel1.Resize += (s, e) => Position3DMapCheckbox();
+
+            // Restore saved state
+        }
+
+        private void Position3DMapCheckbox()
+        {
+            if (CB_3dmap == null || CB_params == null || CHK_autopan == null)
+                return;
+
+            CB_3dmap.Location = new Point(CB_params.Right + 10, CB_params.Top);
+            CHK_autopan.Location = new Point(CB_3dmap.Right + 10, CHK_autopan.Top);
+        }
+
+        private void SaveSplitRatio(SplitContainer split, string settingsKey)
+        {
+            if (split == null)
+                return;
+
+            double total = split.Orientation == Orientation.Horizontal ? split.Height : split.Width;
+            if (total <= 0)
+                return;
+
+            double ratio = split.SplitterDistance / total;
+            ratio = Math.Max(MinSplitRatio, Math.Min(1.0 - MinSplitRatio, ratio));
+            Settings.Instance[settingsKey] = ratio.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        }
+
+        private void ApplySplitRatio(SplitContainer split, string settingsKey, double defaultRatio = 0.5)
+        {
+            if (split == null)
+                return;
+
+            double total = split.Orientation == Orientation.Horizontal ? split.Height : split.Width;
+            if (total <= 0)
+                return;
+
+            double ratio = defaultRatio;
+            if (Settings.Instance.ContainsKey(settingsKey))
+            {
+                if (double.TryParse(Settings.Instance[settingsKey], System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out double savedRatio))
+                {
+                    ratio = savedRatio;
+                }
+            }
+
+            // For SubMainLeft when HUD is on left (not swapped), don't enforce 20% min on bottom pane
+            bool isSubMainLeftWithHud = split == SubMainLeft &&
+                (!Settings.Instance.ContainsKey("HudSwap") || Settings.Instance["HudSwap"] != "true");
+
+            if (isSubMainLeftWithHud)
+            {
+                // Allow HUD to use more space - no minimum ratio constraint
+                split.Panel1MinSize = 0;
+                split.Panel2MinSize = 0;
+                return;
+            }
+
+            ratio = Math.Max(MinSplitRatio, Math.Min(1.0 - MinSplitRatio, ratio));
+
+            int minSize = (int)(total * MinSplitRatio);
+            split.Panel1MinSize = minSize;
+            split.Panel2MinSize = minSize;
+
+            int distance = (int)Math.Round(total * ratio);
+            distance = Math.Max(minSize, Math.Min((int)total - minSize, distance));
+            split.SplitterDistance = distance;
+        }
+
         public FlightData()
         {
             log.Info("Ctor Start");
 
             InitializeComponent();
+            MoveMapControlsAboveTuning();
+            Add3DMapCheckbox();
 
             log.Info("Components Done");
 
+            // Initialize and add StatusControl to tabStatus BEFORE replacing with ThemedTabStrip
+            _statusControl = new Controls.StatusControl();
+            _statusControl.Dock = DockStyle.Fill;
+            tabStatus.Controls.Add(_statusControl);
+
+            // Replace TabControl with ThemedTabStrip
+            ReplaceTabControlWithThemedTabStrip();
+
             instance = this;
+
+            ConfigureScriptsButtonsLayout();
+            ConfigureTelemetryLogLayout();
 
             this.SubMainLeft.Panel1.ControlAdded += (sender, e) => ManageLeftPanelVisibility();
             this.SubMainLeft.Panel1.ControlRemoved += (sender, e) => ManageLeftPanelVisibility();
-            this.tabControlactions.ControlAdded += (sender, e) => ManageLeftPanelVisibility();
-            this.tabControlactions.ControlRemoved += (sender, e) => ManageLeftPanelVisibility();
+            this._themedTabStrip.ControlAdded += (sender, e) => ManageLeftPanelVisibility();
+            this._themedTabStrip.ControlRemoved += (sender, e) => ManageLeftPanelVisibility();
             this.panel_persistent.ControlAdded += (sender, e) => ManageLeftPanelVisibility();
             this.panel_persistent.ControlRemoved += (sender, e) => ManageLeftPanelVisibility();
+
             //    _serializer = new DockStateSerializer(dockContainer1);
             //    _serializer.SavePath = Application.StartupPath + Path.DirectorySeparatorChar + "FDscreen.xml";
             //    dockContainer1.PreviewRenderer = new PreviewRenderer();
@@ -269,7 +555,10 @@ namespace MissionPlanner.GCSViews
             mymap.Paint += mymap_Paint;
 
             // populate the unmodified base list
-            tabControlactions.TabPages.ForEach(i => { TabListOriginal.Add((TabPage) i); });
+            foreach (var tabPage in _themedTabStrip.TabPages)
+            {
+                TabListOriginal.Add(tabPage);
+            }
 
             //  mymap.Manager.UseMemoryCache = false;
 
@@ -350,16 +639,42 @@ namespace MissionPlanner.GCSViews
                 }
             }
 
-            CMB_action.DataSource = ActionList;
+            // Initialize FlightDataActions control
+            flightDataActions1.Initialize();
 
-            CMB_modes.DataSource = ArduPilot.Common.getModesList(MainV2.comPort.MAV.cs.firmware);
-            CMB_modes.ValueMember = "Key";
-            CMB_modes.DisplayMember = "Value";
+            // Set up action combobox through FlightDataActions
+            flightDataActions1.CMB_action.DataSource = ActionList;
+
+            flightDataActions1.CMB_modes.DataSource = ArduPilot.Common.getModesList(MainV2.comPort.MAV);
+            flightDataActions1.CMB_modes.ValueMember = "Key";
+            flightDataActions1.CMB_modes.DisplayMember = "Value";
 
             //default to auto
-            CMB_modes.Text = "Auto";
+            flightDataActions1.CMB_modes.Text = "Auto";
 
-            CMB_setwp.SelectedIndex = 0;
+            // Add initial waypoint item and select it
+            flightDataActions1.CMB_setwp.Items.Add("0 (Home)");
+            flightDataActions1.CMB_setwp.SelectedIndex = 0;
+
+            // Wire up event handlers to FlightDataActions controls
+            flightDataActions1.BUTactiondo.Click += BUTactiondo_Click;
+            flightDataActions1.BUT_setwp.Click += BUT_setwp_Click;
+            flightDataActions1.BUT_setmode.Click += BUT_setmode_Click;
+            flightDataActions1.BUT_mountmode.Click += BUT_mountmode_Click;
+            flightDataActions1.BUTrestartmission.Click += BUTrestartmission_Click;
+            flightDataActions1.BUT_resumemis.Click += BUT_resumemis_Click;
+            flightDataActions1.modifyandSetSpeed.Click += modifyandSetSpeed_Click;
+            flightDataActions1.modifyandSetAlt.Click += modifyandSetAlt_Click;
+            flightDataActions1.modifyandSetLoiterRad.Click += modifyandSetLoiterRad_Click;
+            flightDataActions1.BUT_Homealt.Click += BUT_Homealt_Click;
+            flightDataActions1.BUT_RAWSensor.Click += BUT_RAWSensor_Click;
+            flightDataActions1.BUT_joystick.Click += BUT_joystick_Click;
+            flightDataActions1.BUT_SendMSG.Click += BUT_SendMSG_Click;
+            flightDataActions1.BUT_clear_track.Click += BUT_clear_track_Click;
+            flightDataActions1.BUT_Reboot.Click += BUT_Reboot_Click;
+            flightDataActions1.BUT_abortland.Click += BUT_abortland_Click;
+            flightDataActions1.CMB_setwp.DropDown += CMB_setwp_Click;
+            flightDataActions1.CMB_modes.Click += CMB_modes_Click;
 
             log.Info("Graph Setup");
             CreateChart(zg1);
@@ -368,7 +683,7 @@ namespace MissionPlanner.GCSViews
             log.Info("Map Setup");
             gMapControl1.CacheLocation = Settings.GetDataDirectory() +
                                          "gmapcache" + Path.DirectorySeparatorChar;
-            gMapControl1.MinZoom = 0;
+            gMapControl1.MinZoom = 4;
             gMapControl1.MaxZoom = 24;
             gMapControl1.Zoom = 3;
 
@@ -425,10 +740,160 @@ namespace MissionPlanner.GCSViews
             myhud.skyColor1 = ThemeManager.HudSkyTop;
             myhud.skyColor2 = ThemeManager.HudSkyBot;
             myhud.hudcolor = ThemeManager.HudText;
+            myhud.targetHeadingColor = ThemeManager.ButBG;
 
+            hud1.SixteenXNine = Settings.Instance.GetBoolean("HUD_SixteenXNine", hud1.SixteenXNine);
             hud1.displayicons = Settings.Instance.GetBoolean("HUD_showicons", false);
 
-            tabControlactions.Multiline = Settings.Instance.GetBoolean("tabControlactions_Multiline", false);
+            // Note: ThemedTabStrip handles overflow with ToolStrip's built-in dropdown, no need for Multiline setting
+
+            // Add Tools button to top-right of map
+            var btnTools = new Controls.MyButton
+            {
+                Text = "Tools",
+                Size = new Size(50, 23),
+                Anchor = AnchorStyles.Top | AnchorStyles.Right
+            };
+            btnTools.Click += (s, e) =>
+            {
+                Form frm = new temp();
+                ThemeManager.ApplyThemeTo(frm);
+                frm.Show();
+            };
+            MapContentPanel.Controls.Add(btnTools);
+            btnTools.BringToFront();
+            // Position it at top-left
+            btnTools.Anchor = AnchorStyles.Top | AnchorStyles.Left;
+            btnTools.Location = new Point(70, 25);
+
+            // Add Propagation button to the right of Tools
+            var btnPropagation = new Controls.MyButton
+            {
+                Text = "Propagation",
+                Size = new Size(80, 23),
+                Anchor = AnchorStyles.Top | AnchorStyles.Left
+            };
+            btnPropagation.Click += (s, e) =>
+            {
+                new PropagationSettings().Show();
+            };
+            MapContentPanel.Controls.Add(btnPropagation);
+            btnPropagation.BringToFront();
+            btnPropagation.Location = new Point(70 + btnTools.Width + 5, 25);
+
+            // Add double-click fly to here checkbox (declare first so it can be referenced in 3D map handler)
+            // Load setting from config (default to true for fresh installs)
+            _doubleClickFlyToHereEnabled = Settings.Instance.GetBoolean("DoubleClickFlyToHere", true);
+            var chkDoubleClickFlyToHere = new CheckBox
+            {
+                Text = "Double-click Fly to Here",
+                AutoSize = true,
+                Anchor = AnchorStyles.Top | AnchorStyles.Left,
+                BackColor = Color.Transparent,
+                ForeColor = Color.White,
+                Checked = _doubleClickFlyToHereEnabled
+            };
+            chkDoubleClickFlyToHere.CheckedChanged += (s, e) =>
+            {
+                _doubleClickFlyToHereEnabled = chkDoubleClickFlyToHere.Checked;
+                Settings.Instance["DoubleClickFlyToHere"] = _doubleClickFlyToHereEnabled.ToString();
+            };
+
+            // Add checkbox to map panel
+            MapContentPanel.Controls.Add(chkDoubleClickFlyToHere);
+            chkDoubleClickFlyToHere.BringToFront();
+            chkDoubleClickFlyToHere.Location = new Point(70 + btnTools.Width + 5 + btnPropagation.Width + 5, 28);
+
+            // Add double-click handler for map (but not on zoom buttons)
+            gMapControl1.DoubleClick += (s, e) =>
+            {
+                var me = e as MouseEventArgs;
+                if (me != null && (GetZoomInRect().Contains(me.Location) || GetZoomOutRect().Contains(me.Location) ||
+                                   _legendButton.HitTest(LegendArea(), me.Location)))
+                {
+                    return; // Don't fly-to-here when double-clicking the map's buttons
+                }
+                if (_doubleClickFlyToHereEnabled)
+                {
+                    goHereToolStripMenuItem_Click(null, null);
+                }
+            };
+
+            // Add zoom controls and scale bar at bottom-left of map
+            // Draw directly on map for true transparency
+            _mapScaleBar = new Controls.MapScaleBar();
+            _mapScaleBar.DrawY = 20;
+            _mapScaleBar.SetMapControl(gMapControl1);
+
+            _autoPanTimer.Tick += AutoPanTick;
+
+            // Track zoom button states and positions
+            _zoomInHover = false;
+            _zoomOutHover = false;
+
+            // Handle mouse events on the map for zoom buttons
+            gMapControl1.MouseMove += (s, e) =>
+            {
+                var zoomInRect = GetZoomInRect();
+                var zoomOutRect = GetZoomOutRect();
+
+                bool newZoomInHover = zoomInRect.Contains(e.Location);
+                bool newZoomOutHover = zoomOutRect.Contains(e.Location);
+
+                if (newZoomInHover != _zoomInHover || newZoomOutHover != _zoomOutHover)
+                {
+                    _zoomInHover = newZoomInHover;
+                    _zoomOutHover = newZoomOutHover;
+                    gMapControl1.Invalidate();
+                }
+
+                bool legendHover = _legendButton.HitTest(LegendArea(), e.Location);
+                if (_legendButton.SetHovered(legendHover))
+                    gMapControl1.Invalidate();
+
+                // Change cursor when over buttons
+                gMapControl1.Cursor = (newZoomInHover || newZoomOutHover || legendHover) ? Cursors.Hand : Cursors.Default;
+            };
+
+            gMapControl1.MouseLeave += (s, e) =>
+            {
+                if (_zoomInHover || _zoomOutHover)
+                {
+                    _zoomInHover = false;
+                    _zoomOutHover = false;
+                    gMapControl1.Invalidate();
+                }
+
+                if (_legendButton.SetHovered(false))
+                    gMapControl1.Invalidate();
+            };
+
+            gMapControl1.MouseClick += (s, e) =>
+            {
+                if (GetZoomInRect().Contains(e.Location))
+                {
+                    if (gMapControl1.ZoomTarget < gMapControl1.MaxZoom)
+                    {
+                        gMapControl1.AnimateZoom(gMapControl1.ZoomTarget + 1);
+                        TRK_zoom.Value = (float)gMapControl1.ZoomTarget;
+                        Zoomlevel.Value = Convert.ToDecimal(gMapControl1.ZoomTarget);
+                    }
+                }
+                else if (GetZoomOutRect().Contains(e.Location))
+                {
+                    if (gMapControl1.ZoomTarget > gMapControl1.MinZoom)
+                    {
+                        gMapControl1.AnimateZoom(gMapControl1.ZoomTarget - 1);
+                        TRK_zoom.Value = (float)gMapControl1.ZoomTarget;
+                        Zoomlevel.Value = Convert.ToDecimal(gMapControl1.ZoomTarget);
+                    }
+                }
+                else if (e.Button == MouseButtons.Left && _legendButton.HitTest(LegendArea(), e.Location))
+                {
+                    _legendButton.Toggle();
+                    gMapControl1.Invalidate();
+                }
+            };
 
         }
 
@@ -456,67 +921,13 @@ namespace MissionPlanner.GCSViews
                 hud1.Dock = DockStyle.Fill;
             }
 
-            if (Settings.Instance.ContainsKey("quickViewRows"))
-            {
-                setQuickViewRowsCols(Settings.Instance["quickViewCols"], Settings.Instance["quickViewRows"]);
-            }
-
-            for (int f = 1; f < 30; f++)
-            {
-                // load settings
-                if (Settings.Instance["quickView" + f] != null)
-                {
-                    Control[] ctls = Controls.Find("quickView" + f, true);
-                    if (ctls.Length > 0)
-                    {
-                        QuickView QV = (QuickView) ctls[0];
-
-                        // set description and unit
-                        string desc = Settings.Instance["quickView" + f];
-                        if (QV.Tag == null)
-                            QV.Tag = desc;
-                        QV.desc = MainV2.comPort.MAV.cs.GetNameandUnit(desc);
-
-                        // set databinding for value
-                        QV.DataBindings.Clear();
-                        try
-                        {
-                            var b = new Binding("number", bindingSourceQuickTab,
-                                Settings.Instance["quickView" + f], true);
-                            b.Format += new ConvertEventHandler(BindingTypeToNumber);
-                            b.Parse += new ConvertEventHandler(NumberToBindingType);
-
-                            QV.DataBindings.Add(b);
-                        }
-                        catch (Exception ex)
-                        {
-                            log.Debug(ex);
-                        }
-                    }
-                }
-                else
-                {
-                    // if no config, update description on predefined
-                    try
-                    {
-                        Control[] ctls = Controls.Find("quickView" + f, true);
-                        if (ctls.Length > 0)
-                        {
-                            QuickView QV = (QuickView) ctls[0];
-                            string desc = QV.desc;
-                            if (QV.Tag == null)
-                                QV.Tag = desc;
-                            QV.desc = MainV2.comPort.MAV.cs.GetNameandUnit(QV.Tag.ToString());
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        log.Debug(ex);
-                    }
-                }
-            }
+            // Load dashboard items
+            LoadDashboardItems();
 
             CheckBatteryShow();
+
+            // Enable drag and drop for all existing QuickView controls
+            EnableQuickViewDragDrop();
 
             // make sure the hud user items/warnings/checklist are using the current state
             HUD.Custom.src = MainV2.comPort.MAV.cs;
@@ -553,6 +964,186 @@ namespace MissionPlanner.GCSViews
             updateDisplayView();
 
             hud1.doResize();
+        }
+
+        private void LoadDashboardItems()
+        {
+            tableLayoutPanelQuick.SuspendLayout();
+
+            try
+            {
+                // Check if we have saved dashboard items
+                bool hasDashboardItems = Settings.Instance.ContainsKey("dashboardItem0");
+
+                if (!hasDashboardItems)
+                {
+                    // No saved config - load defaults from CSV directly
+                    var defaults = LoadQuickViewDefaultsFromCSV();
+                    if (defaults != null)
+                    {
+                        int defaultRows = defaults.GetLength(0);
+                        int defaultCols = defaults.GetLength(1);
+                        setQuickViewRowsCols(defaultCols.ToString(), defaultRows.ToString());
+
+                        // Apply defaults to each QuickView
+                        foreach (Control ctrl in tableLayoutPanelQuick.Controls)
+                        {
+                            if (ctrl is QuickView qv)
+                            {
+                                var pos = tableLayoutPanelQuick.GetPositionFromControl(qv);
+                                if (pos.Row < defaultRows && pos.Column < defaultCols)
+                                {
+                                    var cellDefault = defaults[pos.Row, pos.Column];
+                                    if (cellDefault != null)
+                                    {
+                                        ApplyQuickViewDefault(qv, cellDefault);
+                                    }
+                                }
+                            }
+                        }
+
+                        // Save in new format for next time
+                        SaveQuickViewArrangement();
+                    }
+                    else
+                    {
+                        // Fallback to default 5x3 grid
+                        setQuickViewRowsCols("5", "3");
+                    }
+                    return;
+                }
+
+                // Load layout dimensions from saved settings
+                string rows = Settings.Instance["dashboardRows"] ?? "3";
+                string cols = Settings.Instance["dashboardCols"] ?? "5";
+                setQuickViewRowsCols(cols, rows);
+
+                // Load each dashboard item
+                // Format: row|col|source|label|color|format|scale|offset|isGauge|gaugeMin|gaugeMax
+                for (int i = 0; i < 30; i++)
+                {
+                    string itemData = Settings.Instance["dashboardItem" + i];
+                    if (string.IsNullOrEmpty(itemData))
+                        continue;
+
+                    string[] parts = itemData.Split('|');
+                    if (parts.Length < 11)
+                        continue;
+
+                    int row = int.Parse(parts[0]);
+                    int col = int.Parse(parts[1]);
+                    string source = parts[2];
+                    string label = parts[3];
+                    string color = parts[4];
+                    string format = parts[5];
+                    double scale = double.Parse(parts[6]);
+                    double offset = double.Parse(parts[7]);
+                    bool isGauge = parts[8] == "1";
+                    double gaugeMin = double.Parse(parts[9]);
+                    double gaugeMax = double.Parse(parts[10]);
+
+                    // Optional color-coding fields (older configs won't have these)
+                    bool isColorCoded = false;
+                    double colorRedValue = 0;
+                    double colorYellowValue = 50;
+                    double colorGreenValue = 100;
+                    if (parts.Length >= 15)
+                    {
+                        isColorCoded = parts[11] == "1";
+                        double.TryParse(parts[12], out colorRedValue);
+                        double.TryParse(parts[13], out colorYellowValue);
+                        double.TryParse(parts[14], out colorGreenValue);
+                    }
+
+                    // Find the control at this position
+                    var ctrl = tableLayoutPanelQuick.GetControlFromPosition(col, row);
+                    if (ctrl is QuickView qv)
+                    {
+                        // Handle customfield source
+                        string desc = source;
+                        if (desc.StartsWith("customfield:"))
+                        {
+                            desc = CurrentState.GetCustomField(desc.Substring(12));
+                        }
+
+                        qv.Tag = desc;
+                        qv.desc = !string.IsNullOrEmpty(label) ? label : MainV2.comPort.MAV.cs.GetNameandUnit(desc);
+                        qv.numberformat = !string.IsNullOrEmpty(format) ? format : "0.00";
+
+                        try
+                        {
+                            qv.numberColor = ColorTranslator.FromHtml(color);
+                            qv.numberColorBackup = qv.numberColor;
+                        }
+                        catch { }
+
+                        qv.scale = scale;
+                        qv.offset = offset;
+                        qv.isGauge = isGauge;
+                        qv.gaugeMin = gaugeMin;
+                        qv.gaugeMax = gaugeMax;
+                        qv.isColorCoded = isColorCoded;
+                        qv.colorRedValue = colorRedValue;
+                        qv.colorYellowValue = colorYellowValue;
+                        qv.colorGreenValue = colorGreenValue;
+
+                        qv.DataBindings.Clear();
+                        BindQuickView(qv);
+                    }
+                }
+
+                // For any controls that weren't loaded from settings, set up their bindings
+                foreach (Control ctrl in tableLayoutPanelQuick.Controls)
+                {
+                    if (ctrl is QuickView qv && qv.Tag != null && qv.DataBindings.Count == 0)
+                    {
+                        qv.DataBindings.Clear();
+                        BindQuickView(qv);
+                    }
+                }
+            }
+            finally
+            {
+                tableLayoutPanelQuick.ResumeLayout(true);
+            }
+        }
+
+        /// <summary>
+        /// Replaces the TabControl with a ThemedTabStrip for better theme support.
+        /// </summary>
+        private void ReplaceTabControlWithThemedTabStrip()
+        {
+            // Create the themed tab strip
+            _themedTabStrip = new Controls.ThemedTabStrip();
+            _themedTabStrip.Name = "themedTabStrip";
+            _themedTabStrip.Dock = DockStyle.Fill;  // Force Fill like original TabControl
+            _themedTabStrip.TabContextMenuStrip = contextMenuStripactionstab;
+
+            // Copy all tab pages from the TabControl
+            var tabPages = new List<TabPage>();
+            foreach (TabPage tabPage in tabControlactions.TabPages)
+            {
+                tabPages.Add(tabPage);
+            }
+
+            // Remove all tab pages from old control (so controls aren't disposed)
+            tabControlactions.TabPages.Clear();
+
+            var parent = tabControlactions.Parent;
+            var tabControlIndex = parent.Controls.GetChildIndex(tabControlactions);
+
+            parent.SuspendLayout();
+            parent.Controls.Remove(tabControlactions);
+            parent.Controls.Add(_themedTabStrip);
+            parent.Controls.SetChildIndex(_themedTabStrip, tabControlIndex);
+            parent.ResumeLayout(true);
+
+            foreach (var tabPage in tabPages)
+            {
+                _themedTabStrip.AddTab(tabPage);
+            }
+
+            _themedTabStrip.SelectedIndexChanged += tabControl1_SelectedIndexChanged;
         }
 
         public void BUT_playlog_Click(object sender, EventArgs e)
@@ -722,49 +1313,59 @@ namespace MissionPlanner.GCSViews
 
             TabListDisplay.Add(tabStatus.Name, MainV2.DisplayConfiguration.displayStatusTab);
 
-            TabListDisplay.Add(tabServo.Name, MainV2.DisplayConfiguration.displayServoTab);
-
             TabListDisplay.Add(tabScripts.Name, MainV2.DisplayConfiguration.displayScriptsTab);
 
             TabListDisplay.Add(tabTLogs.Name, MainV2.DisplayConfiguration.displayTelemetryTab);
-
-            TabListDisplay.Add(tablogbrowse.Name, MainV2.DisplayConfiguration.displayDataflashTab);
 
             TabListDisplay.Add(tabPagemessages.Name, MainV2.DisplayConfiguration.displayMessagesTab);
 
             TabListDisplay.Add(tabTransponder.Name, MainV2.DisplayConfiguration.displayTransponderTab);
 
-            TabListDisplay.Add(tabAuxFunction.Name, MainV2.DisplayConfiguration.displayAuxFunctionTab);
+            TabListDisplay.Add(tabParams.Name, MainV2.DisplayConfiguration.displayParamsTab);
 
-            TabListDisplay.Add(tabPayload.Name, MainV2.DisplayConfiguration.displayPayloadTab);
+            TabListDisplay.Add(tabVideo.Name, MainV2.DisplayConfiguration.displayVideoTab);
+
+            TabListDisplay.Add(tabTuning.Name, MainV2.DisplayConfiguration.displayTuningTab);
+
+            TabListDisplay.Add(tabInspector.Name, MainV2.DisplayConfiguration.displayInspectorTab);
         }
 
         private void loadTabControlActions()
         {
+            if (TabListOriginal == null || TabListOriginal.Count == 0)
+                return;
+
             string tabs = Settings.Instance["tabcontrolactions"];
 
-            if (String.IsNullOrEmpty(tabs) || TabListOriginal == null || TabListOriginal.Count == 0)
+            _themedTabStrip.Clear();
+
+            // If no saved configuration, show all tabs by default
+            if (String.IsNullOrEmpty(tabs))
+            {
+                foreach (TabPage tabPage in TabListOriginal)
+                {
+                    if ((TabListDisplay.ContainsKey(tabPage.Name) && TabListDisplay[tabPage.Name] == true) || !TabListDisplay.ContainsKey(tabPage.Name))
+                    {
+                        _themedTabStrip.AddTab(tabPage);
+                        log.Debug("add tabControlactions (default) " + tabPage.Name);
+                    }
+                }
                 return;
+            }
 
             string[] tabarray = tabs.Split(';');
 
             if (tabarray.Length == 0)
                 return;
 
-            tabControlactions.TabPages.Clear();
-
             foreach (var tabname in tabarray)
             {
                 bool added = false;
                 foreach (TabPage tabPage in TabListOriginal)
                 {
-                    // skip the Quick tab if it is currently undocked into a popup window
-                    if (tabQuickDetached && tabPage == tabQuick)
-                        continue;
-
                     if (tabPage.Name == tabname && ((TabListDisplay.ContainsKey(tabname) && TabListDisplay[tabname] == true) || !TabListDisplay.ContainsKey(tabname)))
                     {
-                        tabControlactions.TabPages.Add(tabPage);
+                        _themedTabStrip.AddTab(tabPage);
                         log.Debug("add tabControlactions " + tabPage.Name);
                         added = true;
                         break;
@@ -783,13 +1384,13 @@ namespace MissionPlanner.GCSViews
             loadTabControlActions();
 
             //we want to at least have one tabpage
-            if (tabControlactions.TabPages.Count == 0 && !tabQuickDetached)
+            if (_themedTabStrip.TabCount == 0)
             {
-                tabControlactions.TabPages.Add(tabQuick);
-                tabControlactions.SelectedIndex = 0;
+                _themedTabStrip.AddTab(tabQuick);
+                _themedTabStrip.SelectedIndex = 0;
             }
 
-            ThemeManager.ApplyThemeTo(tabControlactions);
+            _themedTabStrip.ApplyTheme();
         }
 
         internal void BUT_run_script_Click(object sender, EventArgs e)
@@ -839,7 +1440,15 @@ namespace MissionPlanner.GCSViews
             try
             {
                 if (hud1 != null)
-                    Settings.Instance["FlightSplitter"] = MainH.SplitterDistance.ToString();
+                {
+                    // Save all split ratios on app close
+                    SaveSplitRatio(MainH, SettingsKeyMainH);
+                    SaveSplitRatio(SubMainLeft, SettingsKeySubMainLeft);
+                    SaveSplitRatio(splitContainer1, SettingsKeyMapBottom);
+                    SaveSplitRatio(splitContainer2, SettingsKeyTuningParams);
+                }
+
+                Dispose3DMap();
             }
             catch
             {
@@ -873,84 +1482,74 @@ namespace MissionPlanner.GCSViews
 
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
         {
-            if (keyData == (Keys.Control | Keys.D1))
-            {
-                tabControlactions.SelectedIndex = 0;
-                return true;
-            }
-            else if (keyData == (Keys.Control | Keys.D2))
-            {
-                tabControlactions.SelectedIndex = 1;
-                return true;
-            }
-            else if (keyData == (Keys.Control | Keys.D3))
-            {
-                tabControlactions.SelectedIndex = 2;
-                return true;
-            }
-            else if (keyData == (Keys.Control | Keys.D4))
-            {
-                tabControlactions.SelectedIndex = 3;
-                return true;
-            }
-            else if (keyData == (Keys.Control | Keys.D5))
-            {
-                tabControlactions.SelectedIndex = 4;
-                return true;
-            }
-            else if (keyData == (Keys.Control | Keys.D6))
-            {
-                tabControlactions.SelectedIndex = 5;
-                return true;
-            }
-            else if (keyData == (Keys.Control | Keys.D7))
-            {
-                tabControlactions.SelectedIndex = 6;
-                return true;
-            }
-            else if (keyData == (Keys.Control | Keys.D8))
-            {
-                tabControlactions.SelectedIndex = 7;
-                return true;
-            }
-            else if (keyData == (Keys.Control | Keys.D9))
-            {
-                tabControlactions.SelectedIndex = 8;
-                return true;
-            }
-            else if (keyData == (Keys.Control | Keys.D0))
-            {
-                tabControlactions.SelectedIndex = 9;
-                return true;
-            }
+            // the shortcuts are the [KeyboardShortcut] methods below
+            return KeyboardShortcuts.Handle(this, ref msg, keyData);
+        }
 
-            if (keyData == (Keys.Space))
-            {
-                if (MainV2.comPort.logplaybackfile != null)
-                {
-                    BUT_playlog_Click(null, null);
-                    return true;
-                }
-            }
-            else if (keyData == (Keys.Subtract))
-            {
-                if (LogPlayBackSpeed > 1)
-                    LogPlayBackSpeed--;
-                else
-                    LogPlayBackSpeed /= 2;
+        [KeyboardShortcut(Keys.Alt | Keys.F, "Swap the 3D map between FPV and the chase view")]
+        internal bool ShortcutFpv()
+        {
+            if (map3DControl == null || !map3DControl.Visible)
+                return false;
 
-                updateLogPlayPosition();
-            }
-            else if (keyData == (Keys.Add))
-            {
-                if (LogPlayBackSpeed > 1)
-                    LogPlayBackSpeed++;
-                else
-                    LogPlayBackSpeed *= 2;
+            map3DControl.ToggleFpvMode();
+            return true;
+        }
 
-                updateLogPlayPosition();
-            }
+        [KeyboardShortcut(Keys.Alt | Keys.H, "Show or hide the HUD over the video (the Video tab's HUD Overlay)")]
+        internal void ShortcutHudOverlay()
+        {
+            flightPlannerVideoOptions1.ToggleHudOverlay();
+        }
 
+        [KeyboardShortcut(Keys.Control | Keys.D1, "Open the tab at that place along the tabs (0 for the tenth)")]
+        [KeyboardShortcut(Keys.Control | Keys.D2, "Open the tab at that place along the tabs (0 for the tenth)")]
+        [KeyboardShortcut(Keys.Control | Keys.D3, "Open the tab at that place along the tabs (0 for the tenth)")]
+        [KeyboardShortcut(Keys.Control | Keys.D4, "Open the tab at that place along the tabs (0 for the tenth)")]
+        [KeyboardShortcut(Keys.Control | Keys.D5, "Open the tab at that place along the tabs (0 for the tenth)")]
+        [KeyboardShortcut(Keys.Control | Keys.D6, "Open the tab at that place along the tabs (0 for the tenth)")]
+        [KeyboardShortcut(Keys.Control | Keys.D7, "Open the tab at that place along the tabs (0 for the tenth)")]
+        [KeyboardShortcut(Keys.Control | Keys.D8, "Open the tab at that place along the tabs (0 for the tenth)")]
+        [KeyboardShortcut(Keys.Control | Keys.D9, "Open the tab at that place along the tabs (0 for the tenth)")]
+        [KeyboardShortcut(Keys.Control | Keys.D0, "Open the tab at that place along the tabs (0 for the tenth)")]
+        private void ShortcutTabAt(Keys keys)
+        {
+            int digit = (keys & Keys.KeyCode) - Keys.D0;
+            _themedTabStrip.SelectedIndex = digit == 0 ? 9 : digit - 1;
+        }
+
+        [KeyboardShortcut(Keys.Space, "Play or pause the log being played back")]
+        private bool ShortcutPlayLog()
+        {
+            if (MainV2.comPort.logplaybackfile == null)
+                return false;
+
+            BUT_playlog_Click(null, null);
+            return true;
+        }
+
+        // the playback speed keys go on to the focused control too
+        [KeyboardShortcut(Keys.Subtract, "Slow the log playback down")]
+        private bool ShortcutPlaybackSlower()
+        {
+            if (LogPlayBackSpeed > 1)
+                LogPlayBackSpeed--;
+            else
+                LogPlayBackSpeed /= 2;
+
+            updateLogPlayPosition();
+            return false;
+        }
+
+        [KeyboardShortcut(Keys.Add, "Speed the log playback up")]
+        private bool ShortcutPlaybackFaster()
+        {
+            if (LogPlayBackSpeed > 1)
+                LogPlayBackSpeed++;
+            else
+                LogPlayBackSpeed *= 2;
+
+            updateLogPlayPosition();
             return false;
         }
 
@@ -979,6 +1578,22 @@ namespace MissionPlanner.GCSViews
 
                 addMissionRouteMarker(marker);
             });
+        }
+
+        /// <summary>
+        /// Adds a vehicle that has a position to the 3D map's set, on the 3D map's ground plus its height above home.
+        /// </summary>
+        private static bool Add3DMapVehicle(List<Map3D.VehicleFeed> vehicles, MAVState MAV)
+        {
+            var cs = MAV.cs;
+            if (cs.lat == 0 || cs.lng == 0)
+                return false;
+
+            var terrainAlt = srtm.getAltitude(cs.lat, cs.lng).alt;
+            vehicles.Add(new Map3D.VehicleFeed(MAV,
+                new PointLatLngAlt(cs.lat, cs.lng, terrainAlt + cs.alt / CurrentState.multiplieralt, "here"),
+                new Vector3(cs.roll, cs.pitch, cs.yaw), new Vector3(cs.vx, cs.vy, cs.vz)));
+            return true;
         }
 
         private void addMissionRouteMarker(GMapMarker marker)
@@ -1020,9 +1635,22 @@ namespace MissionPlanner.GCSViews
 
         private void BUT_abort_script_Click(object sender, EventArgs e)
         {
-            scriptthread.Abort();
+            if (scriptthread == null || !scriptthread.IsAlive)
+            {
+                scriptrunning = false;
+                return;
+            }
+
+            try
+            {
+                scriptthread.Abort();
+            }
+            catch (ThreadStateException)
+            {
+                // ignore if thread is not in a state that can be aborted
+            }
+
             scriptrunning = false;
-            BUT_abort_script.Visible = false;
         }
 
         private void BUT_abortland_Click(object sender, EventArgs e)
@@ -1124,8 +1752,8 @@ namespace MissionPlanner.GCSViews
             {
                 if (sc.Name == "FlightPlanner")
                 {
-                    splitContainer1.Panel2.Controls.Remove(sc.Control);
-                    splitContainer1.Panel2.Controls.Remove((Control) sender);
+                    MapContentPanel.Controls.Remove(sc.Control);
+                    MapContentPanel.Controls.Remove((Control) sender);
                     sc.Control.Visible = false;
 
                     if (sc.Control is IDeactivate)
@@ -1137,7 +1765,7 @@ namespace MissionPlanner.GCSViews
                 }
             }
 
-            foreach (Control ctl in splitContainer1.Panel2.Controls)
+            foreach (Control ctl in MapContentPanel.Controls)
             {
                 ctl.Visible = true;
             }
@@ -1407,19 +2035,34 @@ namespace MissionPlanner.GCSViews
                 if (MainV2.comPort.MAV.param.ContainsKey("MNT_MODE"))
                 {
                     MainV2.comPort.setParam(MainV2.comPort.sysidcurrent, (byte) MainV2.comPort.compidcurrent,
-                        "MNT_MODE", (int) CMB_mountmode.SelectedValue);
+                        "MNT_MODE", (int) flightDataActions1.CMB_mountmode.SelectedValue);
                 }
                 else
                 {
                     // copter 3.3 acks with an error, but is ok
                     MainV2.comPort.doCommand(MainV2.comPort.sysidcurrent, (byte) MainV2.comPort.compidcurrent,
                         MAVLink.MAV_CMD.DO_MOUNT_CONTROL, 0, 0, 0, 0, 0, 0,
-                        (int) CMB_mountmode.SelectedValue);
+                        (int) flightDataActions1.CMB_mountmode.SelectedValue);
                 }
             }
             catch
             {
                 CustomMessageBox.Show(Strings.ErrorNoResponse, Strings.ERROR);
+            }
+        }
+
+        private void BUT_Reboot_Click(object sender, EventArgs e)
+        {
+            if (CustomMessageBox.Show("Are you sure you want to reboot the autopilot?", "Reboot", MessageBoxButtons.YesNo) == (int)DialogResult.Yes)
+            {
+                try
+                {
+                    MainV2.comPort.doReboot(false, true);
+                }
+                catch
+                {
+                    CustomMessageBox.Show(Strings.CommandFailed, Strings.ERROR);
+                }
             }
         }
 
@@ -1481,12 +2124,12 @@ namespace MissionPlanner.GCSViews
 
         private void BUT_resetGimbalPos_Click(object sender, EventArgs e)
         {
-            trackBarPitch.Value = 0;
-            trackBarRoll.Value = 0;
-            trackBarYaw.Value = 0;
+            flightDataActions1.TrackBarPitch.Value = 0;
+            flightDataActions1.TrackBarRoll.Value = 0;
+            flightDataActions1.TrackBarYaw.Value = 0;
             MainV2.comPort.setMountConfigure(MAVLink.MAV_MOUNT_MODE.MAVLINK_TARGETING, false, false, false);
-            MainV2.comPort.setMountControl((float) trackBarPitch.Value * 100.0f, (float) trackBarRoll.Value * 100.0f,
-                (float) trackBarYaw.Value * 100.0f, false);
+            MainV2.comPort.setMountControl((float) flightDataActions1.TrackBarPitch.Value * 100.0f, (float) flightDataActions1.TrackBarRoll.Value * 100.0f,
+                (float) flightDataActions1.TrackBarYaw.Value * 100.0f, false);
         }
 
         private void BUT_resumemis_Click(object sender, EventArgs e)
@@ -1656,14 +2299,19 @@ namespace MissionPlanner.GCSViews
         {
             if (MainV2.comPort.MAV.cs.failsafe)
             {
-                if (CustomMessageBox.Show("You are in failsafe, are you sure?", "Failsafe", MessageBoxButtons.YesNo) !=
-                    (int) DialogResult.Yes)
+                var confirmResult = Common.MessageShowAgain(
+                    "Failsafe",
+                    "You are in failsafe, are you sure you want to change mode?",
+                    true,
+                    "FailsafeModeChangeConfirmation");
+
+                if (confirmResult != DialogResult.OK)
                 {
                     return;
                 }
             }
 
-            MainV2.comPort.setMode(CMB_modes.Text);
+            MainV2.comPort.setMode(flightDataActions1.CMB_modes.Text);
         }
 
         private void BUT_setwp_Click(object sender, EventArgs e)
@@ -1672,7 +2320,7 @@ namespace MissionPlanner.GCSViews
             {
                 ((Control) sender).Enabled = false;
                 MainV2.comPort.setWPCurrent(MainV2.comPort.MAV.sysid, MainV2.comPort.MAV.compid,
-                    (ushort) CMB_setwp.SelectedIndex); // set nav to
+                    (ushort) flightDataActions1.CMB_setwp.SelectedIndex); // set nav to
             }
             catch
             {
@@ -1684,19 +2332,47 @@ namespace MissionPlanner.GCSViews
 
         private void BUT_speed1_Click(object sender, EventArgs e)
         {
-            LogPlayBackSpeed = double.Parse(((MyButton) sender).Tag.ToString(), CultureInfo.InvariantCulture);
-            lbl_playbackspeed.Text = "x " + LogPlayBackSpeed;
+            if (sender is MyButton btn && double.TryParse(btn.Tag.ToString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var speed))
+            {
+                SetPlaybackSpeed(speed);
+            }
+        }
+
+        private void comboPlaybackSpeed_SelectedIndexChanged(object sender, EventArgs e)
+        {
+            if (double.TryParse(comboPlaybackSpeed.SelectedItem?.ToString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var speed))
+            {
+                SetPlaybackSpeed(speed);
+            }
+        }
+
+        private void SetPlaybackSpeed(double speed)
+        {
+            LogPlayBackSpeed = speed;
+            if (comboPlaybackSpeed != null)
+            {
+                var formatted = speed.ToString(CultureInfo.InvariantCulture);
+                int idx = comboPlaybackSpeed.Items.IndexOf(formatted);
+                if (idx >= 0 && comboPlaybackSpeed.SelectedIndex != idx)
+                    comboPlaybackSpeed.SelectedIndex = idx;
+            }
+            UpdatePlaybackSpeedLabel();
+        }
+
+        private void UpdatePlaybackSpeedLabel()
+        {
+            lbl_playbackspeed.Text = "x " + LogPlayBackSpeed.ToString(CultureInfo.InvariantCulture);
         }
 
         private void BUTactiondo_Click(object sender, EventArgs e)
         {
             // Custom action handling. Only actions registered by a plugin are in the
             // dictionary, so an indexer lookup would throw for every built in action.
-            if (CustomActions.TryGetValue(CMB_action.Text, out var customAction) && customAction != null)
+            if (CustomActions.TryGetValue(flightDataActions1.CMB_action.Text, out var customAction) && customAction != null)
             {
                 try
                 {
-                    customAction.Invoke(CMB_action.Text);
+                    customAction.Invoke(flightDataActions1.CMB_action.Text);
                 }
                 catch (Exception ex)
                 {
@@ -1705,7 +2381,7 @@ namespace MissionPlanner.GCSViews
                 return;
             }
 
-            if (CMB_action.Text == actions.Format_SD_Card.ToString())
+            if (flightDataActions1.CMB_action.Text == actions.Format_SD_Card.ToString())
             {
                  try
                 {
@@ -1723,7 +2399,7 @@ namespace MissionPlanner.GCSViews
 
             try
             {
-                if (CMB_action.Text == actions.Trigger_Camera.ToString())
+                if (flightDataActions1.CMB_action.Text == actions.Trigger_Camera.ToString())
                 {
                     MainV2.comPort.setDigicamControl(true);
                     return;
@@ -1735,7 +2411,7 @@ namespace MissionPlanner.GCSViews
                 return;
             }
 
-            if (CMB_action.Text == actions.Scripting_cmd_stop_and_restart.ToString())
+            if (flightDataActions1.CMB_action.Text == actions.Scripting_cmd_stop_and_restart.ToString())
             {
                 try
                 {
@@ -1749,7 +2425,7 @@ namespace MissionPlanner.GCSViews
                 }
             }
 
-            if (CMB_action.Text == actions.Scripting_cmd_stop.ToString())
+            if (flightDataActions1.CMB_action.Text == actions.Scripting_cmd_stop.ToString())
             {
                 try
                 {
@@ -1763,7 +2439,7 @@ namespace MissionPlanner.GCSViews
                 }
             }
 
-            if (CMB_action.Text == actions.System_Time.ToString())
+            if (flightDataActions1.CMB_action.Text == actions.System_Time.ToString())
             {
                 var now = DateTime.UtcNow;
                 var epoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
@@ -1783,7 +2459,7 @@ namespace MissionPlanner.GCSViews
             }
 
             if (
-                CustomMessageBox.Show("Are you sure you want to do " + CMB_action.Text + " ?", "Action",
+                CustomMessageBox.Show("Are you sure you want to do " + flightDataActions1.CMB_action.Text + " ?", "Action",
                     MessageBoxButtons.YesNo) == (int) DialogResult.Yes)
             {
                 try
@@ -1795,21 +2471,21 @@ namespace MissionPlanner.GCSViews
                     int param3 = 0;
 
                     // request gyro
-                    if (CMB_action.Text == actions.Preflight_Calibration.ToString())
+                    if (flightDataActions1.CMB_action.Text == actions.Preflight_Calibration.ToString())
                     {
                         if (MainV2.comPort.MAV.cs.firmware == Firmwares.ArduCopter2)
                             param1 = 1; // gyro
                         param3 = 1; // baro / airspeed
                     }
 
-                    if (CMB_action.Text == actions.Terminate_Flight.ToString())
+                    if (flightDataActions1.CMB_action.Text == actions.Terminate_Flight.ToString())
                     {
                         MainV2.comPort.doCommand(MainV2.comPort.MAV.sysid, MainV2.comPort.MAV.compid, MAVLink.MAV_CMD.DO_FLIGHTTERMINATION, 1.0f, 0, 0, 0, 0, 0, 0);
                         ((Control)sender).Enabled = true;
                         return;
                     }
 
-                    if (CMB_action.Text == actions.Parachute_Release.ToString())
+                    if (flightDataActions1.CMB_action.Text == actions.Parachute_Release.ToString())
                     {
                         if (!MainV2.comPort.doCommand(MAVLink.MAV_CMD.DO_PARACHUTE,
                                 (float) MAVLink.PARACHUTE_ACTION.PARACHUTE_RELEASE, 0, 0, 0, 0, 0, 0))
@@ -1820,13 +2496,13 @@ namespace MissionPlanner.GCSViews
                         return;
                     }
 
-                    if (CMB_action.Text == actions.Preflight_Reboot_Shutdown.ToString())
+                    if (flightDataActions1.CMB_action.Text == actions.Preflight_Reboot_Shutdown.ToString())
                     {
                         MainV2.comPort.doReboot();
                         ((Control) sender).Enabled = true;
                         return;
                     }
-                    if (CMB_action.Text == actions.Reboot_Mass_Storage.ToString())
+                    if (flightDataActions1.CMB_action.Text == actions.Reboot_Mass_Storage.ToString())
                     {
                         const float rebootToMassStorage = 5f; // ArduPilot REBOOT_TO_MASS_STORAGE action
                         MainV2.comPort.doCommand(MainV2.comPort.MAV.sysid, MainV2.comPort.MAV.compid,
@@ -1834,19 +2510,19 @@ namespace MissionPlanner.GCSViews
                         ((Control) sender).Enabled = true;
                         return;
                     }
-                    if (CMB_action.Text == actions.HighLatency_Enable.ToString())
+                    if (flightDataActions1.CMB_action.Text == actions.HighLatency_Enable.ToString())
                     {
                         MainV2.comPort.doHighLatency(true);
                         ((Control)sender).Enabled = true;
                         return;
                     }
-                    if (CMB_action.Text == actions.HighLatency_Disable.ToString())
+                    if (flightDataActions1.CMB_action.Text == actions.HighLatency_Disable.ToString())
                     {
                         MainV2.comPort.doHighLatency(false);
                         ((Control)sender).Enabled = true;
                         return;
                     }
-                    if (CMB_action.Text == actions.Toggle_Safety_Switch.ToString())
+                    if (flightDataActions1.CMB_action.Text == actions.Toggle_Safety_Switch.ToString())
                     {
                         var target_system = MainV2.comPort.sysidcurrent;
                         if (target_system == 0) {
@@ -1859,20 +2535,20 @@ namespace MissionPlanner.GCSViews
                         ((Control)sender).Enabled = true;
                         return;
                     }
-                    if (CMB_action.Text == actions.Engine_Start.ToString())
+                    if (flightDataActions1.CMB_action.Text == actions.Engine_Start.ToString())
                     {
                         MainV2.comPort.doEngineControl(MainV2.comPort.sysidcurrent, (byte)MainV2.comPort.compidcurrent, true);
                         ((Control)sender).Enabled = true;
                         return;
                     }
-                    if (CMB_action.Text == actions.Engine_Stop.ToString())
+                    if (flightDataActions1.CMB_action.Text == actions.Engine_Stop.ToString())
                     {
                         MainV2.comPort.doEngineControl(MainV2.comPort.sysidcurrent, (byte)MainV2.comPort.compidcurrent, false);
                         ((Control)sender).Enabled = true;
                         return;
                     }
 
-                    if (CMB_action.Text == actions.Battery_Reset.ToString())
+                    if (flightDataActions1.CMB_action.Text == actions.Battery_Reset.ToString())
                     {
                         param1 = 0xff; // batt 1
                         param2 = 100; // 100%
@@ -1882,12 +2558,12 @@ namespace MissionPlanner.GCSViews
                     MAVLink.MAV_CMD cmd;
                     try
                     {
-                        cmd = (MAVLink.MAV_CMD) Enum.Parse(typeof(MAVLink.MAV_CMD), CMB_action.Text.ToUpper(CultureInfo.InvariantCulture));
+                        cmd = (MAVLink.MAV_CMD) Enum.Parse(typeof(MAVLink.MAV_CMD), flightDataActions1.CMB_action.Text.ToUpper(CultureInfo.InvariantCulture));
                     }
                     catch (ArgumentException ex)
                     {
                         cmd = (MAVLink.MAV_CMD) Enum.Parse(typeof(MAVLink.MAV_CMD),
-                            "DO_START_" + CMB_action.Text.ToUpper(CultureInfo.InvariantCulture));
+                            "DO_START_" + flightDataActions1.CMB_action.Text.ToUpper(CultureInfo.InvariantCulture));
                     }
 
                     if (MainV2.comPort.doCommand(cmd, param1, param2, param3, 0, 0, 0, 0))
@@ -1924,7 +2600,7 @@ namespace MissionPlanner.GCSViews
             ((Control) sender).Enabled = true;
         }
 
-        void cam_camimage(Image camimage)
+        public void cam_camimage(Image camimage)
         {
             hud1.bgimage = camimage;
         }
@@ -1933,21 +2609,217 @@ namespace MissionPlanner.GCSViews
         {
             if (CB_tuning.Checked)
             {
-                splitContainer1.Panel1Collapsed = false;
-                ZedGraphTimer.Enabled = true;
-                ZedGraphTimer.Start();
-                zg1.Visible = true;
-                zg1.Refresh();
+                if (CB_params.Checked) CB_params.Checked = false;
+                if (CB_3dmap.Checked) CB_3dmap.Checked = false;
+            }
+            Settings.Instance["CB_tuning"] = CB_tuning.Checked.ToString();
+            UpdateSplitContainerLayout();
+        }
+
+        private void CB_params_CheckedChanged(object sender, EventArgs e)
+        {
+            if (CB_params.Checked)
+            {
+                if (CB_tuning.Checked) CB_tuning.Checked = false;
+                if (CB_3dmap.Checked) CB_3dmap.Checked = false;
+            }
+            Settings.Instance["CB_params"] = CB_params.Checked.ToString();
+            UpdateSplitContainerLayout();
+        }
+
+        private void CB_3dmap_CheckedChanged(object sender, EventArgs e)
+        {
+            if (CB_3dmap.Checked)
+            {
+                if (CB_tuning.Checked) CB_tuning.Checked = false;
+                if (CB_params.Checked) CB_params.Checked = false;
+            }
+            Settings.Instance["CB_3dmap"] = CB_3dmap.Checked.ToString();
+            Toggle3DMap(CB_3dmap.Checked);
+            UpdateSplitContainerLayout();
+        }
+
+        public bool Is3DMapEnabled => CB_3dmap != null && CB_3dmap.Checked;
+
+        // Force-hide the 3D map (used during app shutdown to ensure GL resources are released cleanly)
+        public void ForceHide3DMap()
+        {
+            try
+            {
+                if (CB_3dmap != null && CB_3dmap.Checked)
+                    CB_3dmap.Checked = false;
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                Toggle3DMap(false);
+            }
+            catch
+            {
+            }
+        }
+
+        public void Toggle3DMap(bool enable)
+        {
+            if (enable)
+            {
+                if (map3DControl == null || map3DControl.IsDisposed)
+                {
+                    Create3DMap();
+                    return;
+                }
+
+                if (map3DHost != null)
+                    map3DHost.Visible = true;
+
+                // Kept from the last time it was shown (Hide3DMap), GL context and all.
+                if (map3DHost != null && !map3DHost.Controls.Contains(map3DControl))
+                {
+                    map3DHost.Controls.Clear();
+                    map3DHost.Controls.Add(map3DControl);
+                }
+
+                map3DControl.Resume();
             }
             else
             {
-                splitContainer1.Panel1Collapsed = true;
+                Hide3DMap();
+            }
+        }
+
+        /// <summary>
+        /// Hides the 3D map without disposing it: it stops drawing and frees its terrain, but keeps its GL context,
+        /// which took the driver about 1.5 s on the UI thread to create every time the map was shown.
+        /// </summary>
+        public void Hide3DMap()
+        {
+            if (map3DControl != null && !map3DControl.IsDisposed)
+                map3DControl.Suspend();
+            if (map3DHost != null)
+                map3DHost.Visible = false;
+        }
+
+        private void Create3DMap()
+        {
+            Dispose3DMap();
+            map3DControl = new Map3D();
+            map3DControl.Dock = DockStyle.Fill;
+            ThemeManager.ApplyThemeTo(map3DControl);
+
+            // Initialize with current 2D map position so tiles load immediately
+            if (gMapControl1 != null && gMapControl1.Position.Lat != 0 && gMapControl1.Position.Lng != 0)
+            {
+                var pos = gMapControl1.Position;
+                // Non-blocking: showing the map must not wait on a 26 MB elevation cell load.
+                double terrainAlt;
+                srtm.TryGetLoadedAltitude(pos.Lat, pos.Lng, out terrainAlt);
+                map3DControl.LocationCenter = new PointLatLngAlt(pos.Lat, pos.Lng, terrainAlt + 100, "init");
+            }
+
+            if (map3DHost != null)
+            {
+                map3DHost.Controls.Clear();
+                map3DHost.Controls.Add(map3DControl);
+                map3DHost.Visible = true;
+            }
+        }
+
+        public void Dispose3DMap()
+        {
+            if (map3DControl != null)
+            {
+                map3DHost?.Controls.Remove(map3DControl);
+                try { map3DControl.Dispose(); } catch { }
+                map3DControl = null;
+            }
+
+            Map3D.instance = null;
+        }
+
+        private void UpdateSplitContainerLayout()
+        {
+            bool tuningChecked = CB_tuning.Checked;
+            bool paramsChecked = CB_params.Checked;
+            bool map3DChecked = CB_3dmap != null && CB_3dmap.Checked;
+
+            splitContainer1.Panel1Collapsed = false;
+
+            // Reset visibility defaults
+            if (map3DHost != null)
+                map3DHost.Visible = false;
+            if (configRawParams2 != null)
+                configRawParams2.Visible = true;
+            if (zg1 != null)
+                zg1.Visible = true;
+
+            if (!map3DChecked)
+                Hide3DMap();
+
+            if (map3DChecked)
+            {
+                splitContainer1.Panel2Collapsed = false;
+                splitContainer2.Panel1Collapsed = true;
+                splitContainer2.Panel2Collapsed = false;
+
+                // Show only the 3D host
+                if (configRawParams2 != null)
+                    configRawParams2.Visible = false;
+                if (zg1 != null)
+                    zg1.Visible = false;
+                if (map3DHost != null)
+                {
+                    map3DHost.Visible = true;
+                    map3DHost.BringToFront();
+                }
+
+                ZedGraphTimer.Enabled = false;
+                ZedGraphTimer.Stop();
+            }
+            else if (tuningChecked || paramsChecked)
+            {
+                splitContainer1.Panel2Collapsed = false;
+                splitContainer2.Panel1Collapsed = !tuningChecked;
+                splitContainer2.Panel2Collapsed = !paramsChecked;
+
+                if (tuningChecked && paramsChecked)
+                {
+                    ZedGraphTimer.Enabled = true;
+                    ZedGraphTimer.Start();
+                    zg1.Visible = true;
+                    zg1.Refresh();
+                    configRawParams2.InitialTreeCollapsed = true;
+                    configRawParams2.Activate();
+                }
+                else if (tuningChecked)
+                {
+                    ZedGraphTimer.Enabled = true;
+                    ZedGraphTimer.Start();
+                    zg1.Visible = true;
+                    zg1.Refresh();
+                }
+                else
+                {
+                    ZedGraphTimer.Enabled = false;
+                    ZedGraphTimer.Stop();
+                    zg1.Visible = false;
+                    configRawParams2.InitialTreeCollapsed = true;
+                    configRawParams2.Activate();
+                }
+            }
+            else
+            {
+                splitContainer1.Panel2Collapsed = true;
+                splitContainer2.Panel1Collapsed = true;
+                splitContainer2.Panel2Collapsed = true;
+
                 ZedGraphTimer.Enabled = false;
                 ZedGraphTimer.Stop();
                 zg1.Visible = false;
             }
 
-            // Fire the splitContainer1_Panel2_Resize event
             splitContainer1_Panel2_Resize(null, null);
         }
 
@@ -1959,8 +2831,97 @@ namespace MissionPlanner.GCSViews
         private void CHK_autopan_CheckedChanged(object sender, EventArgs e)
         {
             Settings.Instance["CHK_autopan"] = CHK_autopan.Checked.ToString();
+            _autoPanTimer.Enabled = CHK_autopan.Checked;
 
             //GCSViews.FlightPlanner.instance.autopan = CHK_autopan.Checked;
+        }
+
+        /// <summary>
+        /// Moves the drawn map by pixels in the map's unrotated space, as GMap's own drag does: the overlays are drawn
+        /// shifted, not re-projected. Setting Position instead re-projects every overlay (fences, KML, no-fly zones)
+        /// and repaints at once, which made dragging this map slow.
+        /// </summary>
+        private void OffsetMap(double x, double y)
+        {
+            _offsetCarryX += x;
+            _offsetCarryY += y;
+            double stepX = Math.Truncate(_offsetCarryX), stepY = Math.Truncate(_offsetCarryY);
+            if (stepX == 0 && stepY == 0)
+                return;
+
+            _offsetCarryX -= stepX;
+            _offsetCarryY -= stepY;
+            gMapControl1.Pan(new GPoint((long)stepX, (long)stepY));
+            // Control.Invalidate, not GMap's: GMap's goes through its invalidator, which repaints at most every 111 ms
+            // (about 9 fps). Windows merges pending repaints, so this paints as often as painting allows.
+            ((Control)gMapControl1).Invalidate();
+        }
+
+        /// <summary>
+        /// Autopan: eases the map towards the vehicle each frame. The target is the last fix carried along at the
+        /// vehicle's ground speed and course, so the map glides at the vehicle's pace instead of stepping at the
+        /// telemetry rate; a vehicle far off screen is recentred at once.
+        /// </summary>
+        private void AutoPanTick(object sender, EventArgs e)
+        {
+            double dt = _autoPanClock.IsRunning ? _autoPanClock.Elapsed.TotalSeconds : 0;
+            _autoPanClock.Restart();
+
+            var cs = MainV2.comPort?.MAV?.cs;
+            // the map holds the mouse capture while the user drags it, even once the pointer leaves the map
+            if (cs == null || (cs.lat == 0 && cs.lng == 0) || !gMapControl1.Visible || gMapControl1.IsDragging ||
+                gMapControl1.Capture)
+                return;
+
+            var fix = new PointLatLng(cs.lat, cs.lng);
+            if (fix != _autoPanFix)
+            {
+                _autoPanFix = fix;
+                _autoPanFixAge.Restart();
+            }
+
+            // carry the fix along for up to a second (the next fix normally arrives well before)
+            double travelled = (cs.groundspeed / CurrentState.multiplierspeed) *
+                               Math.Min(1.0, _autoPanFixAge.Elapsed.TotalSeconds);
+            double course = cs.groundcourse * Math.PI / 180;
+            var target = new PointLatLng(
+                fix.Lat + travelled * Math.Cos(course) / 111320.0,
+                fix.Lng + travelled * Math.Sin(course) / (111320.0 * Math.Max(0.01, Math.Cos(fix.Lat * Math.PI / 180))));
+
+            // in the frame the map pans in, with the fractional zoom applied, so the vehicle lands on the centre
+            var vehicle = gMapControl1.FromLatLngToMapLocal(target);
+            double dx = gMapControl1.Core.Width / 2.0 - vehicle.X, dy = gMapControl1.Core.Height / 2.0 - vehicle.Y;
+
+            if (Math.Abs(dx) > gMapControl1.Width || Math.Abs(dy) > gMapControl1.Height)
+            {
+                gMapControl1.Position = target;
+                return;
+            }
+
+            // cover the same share of the gap per second whatever the frame rate (a quarter-second time constant)
+            double share = 1 - Math.Exp(-Math.Min(dt, 0.1) / 0.25);
+
+            // how far the view moves this frame
+            double moveX = -dx * share, moveY = -dy * share;
+
+            // Don't back the view up along the vehicle's course for the small steps new fixes make: one landing behind
+            // the carried-along target would otherwise reverse the pan for a moment, so the view waits for the vehicle
+            // to catch up. A vehicle well behind the centre (the map was dragged ahead of it) is panned back to as
+            // usual. The map's local space is north-up whatever its rotation, so the course gives the direction.
+            if (cs.groundspeed / CurrentState.multiplierspeed > 0.5)
+            {
+                double alongX = Math.Sin(course), alongY = -Math.Cos(course);
+                double behind = dx * alongX + dy * alongY;
+                double jitter = Math.Max(15, Math.Min(gMapControl1.Width, gMapControl1.Height) / 2.0 * 0.1);
+                double along = moveX * alongX + moveY * alongY;
+                if (along < 0 && behind < jitter)
+                {
+                    moveX -= along * alongX;
+                    moveY -= along * alongY;
+                }
+            }
+
+            OffsetMap(-moveX, -moveY);
         }
 
         void chk_box_tunningCheckedChanged(object sender, EventArgs e)
@@ -2502,38 +3463,6 @@ namespace MissionPlanner.GCSViews
             }
         }
 
-        void chk_box_quickview_CheckedChanged(object sender, EventArgs e)
-        {
-            CheckBox checkbox = (CheckBox) sender;
-
-            if (checkbox.Checked)
-            {
-                // save settings
-                Settings.Instance[((QuickView) checkbox.Tag).Name] = checkbox.Name;
-
-                // set description
-                string desc = checkbox.Name;
-                ((QuickView) checkbox.Tag).Tag = desc;
-
-                desc = MainV2.comPort.MAV.cs.GetNameandUnit(desc);
-
-                ((QuickView) checkbox.Tag).desc = desc;
-
-                // set databinding for value
-                ((QuickView) checkbox.Tag).DataBindings.Clear();
-
-                var b = new Binding("number", bindingSourceQuickTab, checkbox.Name,
-                    true);
-                b.Format += new ConvertEventHandler(BindingTypeToNumber);
-                b.Parse += new ConvertEventHandler(NumberToBindingType);
-
-                ((QuickView) checkbox.Tag).DataBindings.Add(b);
-
-                // close selection form
-                ((Form) checkbox.Parent).Close();
-            }
-        }
-
         private void NumberToBindingType(object sender, ConvertEventArgs e)
         {
 
@@ -2562,64 +3491,69 @@ namespace MissionPlanner.GCSViews
 
         private void CMB_modes_Click(object sender, EventArgs e)
         {
-            string current_value = CMB_modes.Text;
-            CMB_modes.DataSource = ArduPilot.Common.getModesList(MainV2.comPort.MAV.cs.firmware);
-            CMB_modes.ValueMember = "Key";
-            CMB_modes.DisplayMember = "Value";
-            CMB_modes.Text = current_value;
+            string current_value = flightDataActions1.CMB_modes.Text;
+            flightDataActions1.CMB_modes.DataSource = ArduPilot.Common.getModesList(MainV2.comPort.MAV);
+            flightDataActions1.CMB_modes.ValueMember = "Key";
+            flightDataActions1.CMB_modes.DisplayMember = "Value";
+            flightDataActions1.CMB_modes.Text = current_value;
         }
 
         private void CMB_setwp_Click(object sender, EventArgs e)
         {
-            CMB_setwp.Items.Clear();
+            UpdateWaypointDropdown();
+        }
 
-            CMB_setwp.Items.Add("0 (Home)");
+        private int _lastWaypointCount = -1;
 
-            int max = 0;
+        private void UpdateWaypointDropdown()
+        {
+            int count = MainV2.comPort.MAV.wps.Count;
 
-            if (MainV2.comPort.MAV.param["CMD_TOTAL"] != null)
+            if (count == _lastWaypointCount)
+                return;
+
+            _lastWaypointCount = count;
+
+            this.BeginInvoke((Action)(() =>
             {
-                int wps = int.Parse(MainV2.comPort.MAV.param["CMD_TOTAL"].ToString());
+                flightDataActions1.CMB_setwp.Items.Clear();
 
-                max = Math.Max(max, wps);
-            }
+                for (int z = 0; z < count; z++)
+                {
+                    if (z == 0)
+                        flightDataActions1.CMB_setwp.Items.Add("0 (Home)");
+                    else
+                        flightDataActions1.CMB_setwp.Items.Add(z.ToString());
+                }
 
-            if (MainV2.comPort.MAV.param["WP_TOTAL"] != null)
-            {
-                int wps = int.Parse(MainV2.comPort.MAV.param["WP_TOTAL"].ToString());
-
-                max = Math.Max(max, wps);
-            }
-
-            if (MainV2.comPort.MAV.param["MIS_TOTAL"] != null)
-            {
-                int wps = int.Parse(MainV2.comPort.MAV.param["MIS_TOTAL"].ToString());
-
-                max = Math.Max(max, wps);
-            }
-
-            if (MainV2.comPort.MAV.wps.Count > 0)
-            {
-                int wps = MainV2.comPort.MAV.wps.Count;
-
-                max = Math.Max(max, wps);
-            }
-
-            for (int z = 1; z <= max; z++)
-            {
-                CMB_setwp.Items.Add(z.ToString());
-            }
+                if (flightDataActions1.CMB_setwp.Items.Count > 0)
+                    flightDataActions1.CMB_setwp.SelectedIndex = 0;
+            }));
         }
 
         private void customizeToolStripMenuItem_Click(object sender, EventArgs e)
         {
             using (Form customForm = new Form())
             {
-                CheckedListBox left = new CheckedListBox();
-                left.Dock = DockStyle.Fill;
-                left.CheckOnClick = true;
+                customForm.Text = "Customize Tabs";
+                customForm.StartPosition = FormStartPosition.CenterParent;
+                customForm.Icon = this.ParentForm?.Icon;
+                customForm.Padding = new Padding(4);
+                customForm.FormBorderStyle = FormBorderStyle.FixedDialog;
+                customForm.MaximizeBox = false;
+                customForm.MinimizeBox = false;
 
-                customForm.Controls.Add(left);
+                // Create a 3-column table layout
+                TableLayoutPanel tableLayout = new TableLayoutPanel();
+                tableLayout.Dock = DockStyle.Fill;
+                tableLayout.ColumnCount = 3;
+                tableLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.33F));
+                tableLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.33F));
+                tableLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.34F));
+                tableLayout.AutoSize = true;
+                tableLayout.Padding = new Padding(4);
+
+                customForm.Controls.Add(tableLayout);
 
                 string tabs = Settings.Instance["tabcontrolactions"];
 
@@ -2632,25 +3566,59 @@ namespace MissionPlanner.GCSViews
 
                 string[] tabarray = tabs.Split(';').Distinct().ToArray();
 
+                // Map checkboxes to TabPages for lookup when saving
+                var checkboxMap = new Dictionary<CheckBox, TabPage>();
+                var checkboxes = new List<CheckBox>();
+
                 foreach (TabPage tabPage in TabListOriginal)
                 {
-                    if((TabListDisplay.ContainsKey(tabPage.Name) && TabListDisplay[tabPage.Name] == true) || !TabListDisplay.ContainsKey(tabPage.Name))
+                    if ((TabListDisplay.ContainsKey(tabPage.Name) && TabListDisplay[tabPage.Name] == true) || !TabListDisplay.ContainsKey(tabPage.Name))
                     {
-                        if (tabarray.Contains(tabPage.Name))
-                            left.Items.Add(tabPage.Name, true);
-                        else
-                            left.Items.Add(tabPage.Name, false);
+                        // Use the tab's Text (display name) for the checkbox, but track by Name
+                        string displayName = string.IsNullOrEmpty(tabPage.Text) ? tabPage.Name : tabPage.Text;
+
+                        CheckBox chk = new CheckBox();
+                        chk.Text = displayName;
+                        chk.Checked = tabarray.Contains(tabPage.Name);
+                        chk.AutoSize = true;
+                        chk.Margin = new Padding(4);
+
+                        checkboxMap[chk] = tabPage;
+                        checkboxes.Add(chk);
                     }
+                }
+
+                // Calculate rows needed for 3 columns
+                int rowCount = (int)Math.Ceiling(checkboxes.Count / 3.0);
+                tableLayout.RowCount = rowCount;
+                for (int i = 0; i < rowCount; i++)
+                {
+                    tableLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+                }
+
+                // Add checkboxes to table in column order
+                for (int i = 0; i < checkboxes.Count; i++)
+                {
+                    int col = i % 3;
+                    int row = i / 3;
+                    tableLayout.Controls.Add(checkboxes[i], col, row);
                 }
 
                 ThemeManager.ApplyThemeTo(customForm);
 
+                // Auto-size the form to fit content
+                customForm.AutoSize = true;
+                customForm.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+
                 customForm.ShowDialog();
 
                 string answer = "";
-                foreach (var tabPage in left.CheckedItems)
+                foreach (var kvp in checkboxMap)
                 {
-                    answer += tabPage + ";";
+                    if (kvp.Key.Checked)
+                    {
+                        answer += kvp.Value.Name + ";";
+                    }
                 }
 
                 Settings.Instance["tabcontrolactions"] = answer;
@@ -2713,6 +3681,9 @@ namespace MissionPlanner.GCSViews
         {
             threadrun = false;
 
+            // Ensure 3D map is torn down to avoid hanging threads
+            try { Toggle3DMap(false); } catch { }
+
             DateTime end = DateTime.Now.AddSeconds(5);
 
             if (thisthread == null)
@@ -2728,8 +3699,106 @@ namespace MissionPlanner.GCSViews
             //thisthread.Join();
         }
 
+        private void ConfigureScriptsButtonsLayout()
+        {
+            var buttons = new[] {BUT_select_script, BUT_run_script, BUT_abort_script, BUT_edit_selected};
+
+            if (buttons.Any(b => b == null))
+                return;
+
+            foreach (var button in buttons)
+            {
+                button.AutoSize = true;
+                button.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+                button.Size = button.GetPreferredSize(Size.Empty);
+            }
+
+            int startX = buttons.Min(b => b.Location.X);
+            int y = buttons.Min(b => b.Location.Y);
+            int currentX = startX;
+
+            foreach (var button in buttons)
+            {
+                button.Location = new Point(currentX, y);
+                currentX += button.Width + 8;
+            }
+        }
+
+        private void ConfigureTelemetryLogLayout()
+        {
+            var buttons = new[] {BUT_loadtelem, BUT_playlog, BUT_log2kml};
+            foreach (var button in buttons.Where(b => b != null))
+            {
+                button.AutoSize = false;
+                button.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+                button.Height = 26;
+                button.MinimumSize = new Size(140, 26);
+                if (button == BUT_loadtelem || button == BUT_playlog)
+                {
+                    button.Width = Math.Max(100, button.MinimumSize.Width);
+                }
+                else
+                {
+                    button.Width = Math.Max(button.Width, button.MinimumSize.Width);
+                }
+                button.TextAlign = ContentAlignment.MiddleCenter;
+                if (button == BUT_log2kml && button.Width < 170)
+                {
+                    button.Width = 170; // extra room so text doesn't wrap/clip
+                }
+
+                if (string.IsNullOrWhiteSpace(button.Text))
+                {
+                    if (button == BUT_loadtelem)
+                        button.Text = "Load Tlog";
+                    else if (button == BUT_playlog)
+                        button.Text = "Play";
+                    else if (button == BUT_log2kml)
+                        button.Text = "Tlog > KML/Graph";
+                }
+            }
+
+            if (LBL_logfn != null)
+            {
+                var margin = LBL_logfn.Margin;
+                LBL_logfn.Margin = new Padding(margin.Left, margin.Top + 12, margin.Right, margin.Bottom);
+            }
+
+            if (comboPlaybackSpeed != null)
+            {
+                var speedOptions = new[] {"0.1", "0.25", "0.5", "1", "2", "5", "10"};
+                comboPlaybackSpeed.Items.Clear();
+                comboPlaybackSpeed.Items.AddRange(speedOptions);
+
+                var current = LogPlayBackSpeed.ToString(CultureInfo.InvariantCulture);
+                int index = Array.IndexOf(speedOptions, current);
+                comboPlaybackSpeed.SelectedIndex = index >= 0 ? index : Array.IndexOf(speedOptions, "1");
+            }
+
+            UpdatePlaybackSpeedLabel();
+
+            // Nudge speed labels down to align visually with buttons
+            if (label2 != null)
+            {
+                var m = label2.Margin;
+                label2.Margin = new Padding(m.Left, m.Top + 20, m.Right, m.Bottom);
+            }
+
+            if (lbl_playbackspeed != null)
+            {
+                var m = lbl_playbackspeed.Margin;
+                lbl_playbackspeed.Margin = new Padding(m.Left, m.Top + 20, m.Right, m.Bottom);
+            }
+        }
+
         private void FlightData_Load(object sender, EventArgs e)
         {
+            // Suspend layout on split containers early to prevent visual flickering during initialization
+            MainH.SuspendLayout();
+            SubMainLeft.SuspendLayout();
+            splitContainer1.SuspendLayout();
+            splitContainer2.SuspendLayout();
+
             POI.POIModified += POI_POIModified;
 
             if (!Settings.Instance.ContainsKey("ShowNoFly") || Settings.Instance.GetBoolean("ShowNoFly"))
@@ -2752,31 +3821,31 @@ namespace MissionPlanner.GCSViews
                 var item = ParameterMetaDataRepository.GetParameterOptionsInt(name, MainV2.comPort.MAV.cs.firmware.ToString());
                 if (item.Count > 0)
                 {
-                    CMB_mountmode.DataSource = item;
-                    CMB_mountmode.DisplayMember = "Value";
-                    CMB_mountmode.ValueMember = "Key";
+                    flightDataActions1.CMB_mountmode.DataSource = item;
+                    flightDataActions1.CMB_mountmode.DisplayMember = "Value";
+                    flightDataActions1.CMB_mountmode.ValueMember = "Key";
                     break;
                 }
             }
 
             if (Settings.Instance["CHK_autopan"] != null)
                 CHK_autopan.Checked = Settings.Instance.GetBoolean("CHK_autopan");
+            _autoPanTimer.Enabled = CHK_autopan.Checked;
 
-            if (MainV2.MONO && Settings.isUnix)
-                ConfigureLinuxActionLayout();
+            if (Settings.Instance["CB_tuning"] != null)
+                CB_tuning.Checked = Settings.Instance.GetBoolean("CB_tuning");
+
+            if (Settings.Instance["CB_params"] != null)
+                CB_params.Checked = Settings.Instance.GetBoolean("CB_params");
+
+            if (Settings.Instance["CB_3dmap"] != null)
+                CB_3dmap.Checked = Settings.Instance.GetBoolean("CB_3dmap");
+
+            // ConfigureLinuxActionLayout() is not called: it resizes the legacy action table and the
+            // HUD splitter, which FlightDataActions and the split-ratio persistence replace.
 
             if (Settings.Instance.ContainsKey("HudSwap") && Settings.Instance["HudSwap"] == "true")
                 SwapHud1AndMap();
-
-            if (Settings.Instance.ContainsKey("FlightSplitter"))
-            {
-                MainH.SplitterDistance = Settings.Instance.GetInt32("FlightSplitter");
-            }
-
-            if (Settings.Instance.ContainsKey("russian_hud"))
-            {
-                hud1.Russian = Settings.Instance.GetBoolean("russian_hud");
-            }
 
             //Remove it later, do not need
             groundColorToolStripMenuItem.Checked = Settings.Instance.GetBoolean("groundColorToolStripMenuItem");
@@ -2786,7 +3855,8 @@ namespace MissionPlanner.GCSViews
 
             prop = new Propagation(gMapControl1);
 
-            splitContainer1.Panel1Collapsed = true;
+            // Set up panel collapsed states (but don't apply ratios yet)
+            UpdateSplitContainerLayout();
 
             try
             {
@@ -2799,6 +3869,36 @@ namespace MissionPlanner.GCSViews
             {
                 mainloop();
             }
+
+            // Apply theme to the themed tab strip
+            _themedTabStrip.ApplyTheme();
+
+            // Defer ratio application until form is fully laid out, then resume layout
+            BeginInvoke((Action)(() =>
+            {
+                try
+                {
+                    // 1. Apply MainH (left/right) split first
+                    ApplySplitRatio(MainH, SettingsKeyMainH);
+
+                    // 2. Apply SubMainLeft ratio
+                    ApplySplitRatio(SubMainLeft, SettingsKeySubMainLeft);
+
+                    // 3. Apply map/bottom panel split
+                    ApplySplitRatio(splitContainer1, SettingsKeyMapBottom);
+
+                    // 4. Apply tuning/params split
+                    ApplySplitRatio(splitContainer2, SettingsKeyTuningParams);
+                }
+                finally
+                {
+                    // Resume layout (suspended at start of FlightData_Load)
+                    splitContainer2.ResumeLayout(true);
+                    splitContainer1.ResumeLayout(true);
+                    SubMainLeft.ResumeLayout(true);
+                    MainH.ResumeLayout(true);
+                }
+            }));
         }
 
         private void FlightData_ParentChanged(object sender, EventArgs e)
@@ -2813,11 +3913,11 @@ namespace MissionPlanner.GCSViews
             {
                 try
                 {
-                    modifyandSetSpeed.Value = (decimal) ((float) MainV2.comPort.MAV.param["WP_SPEED_MAX"] / 100.0);
+                    flightDataActions1.modifyandSetSpeed.Value = (decimal) ((float) MainV2.comPort.MAV.param["WP_SPEED_MAX"] / 100.0);
                 }
                 catch
                 {
-                    modifyandSetSpeed.Enabled = false;
+                    flightDataActions1.modifyandSetSpeed.Enabled = false;
                 }
             }
             // plane 3.7 and below with airspeed, uses ARSPD_ENABLE:
@@ -2835,11 +3935,11 @@ namespace MissionPlanner.GCSViews
             {
                 try
                 {
-                    modifyandSetSpeed.Value = (decimal) ((float) MainV2.comPort.MAV.param["TRIM_ARSPD_CM"] / 100.0);
+                    flightDataActions1.modifyandSetSpeed.Value = (decimal) ((float) MainV2.comPort.MAV.param["TRIM_ARSPD_CM"] / 100.0);
                 }
                 catch
                 {
-                    modifyandSetSpeed.Enabled = false;
+                    flightDataActions1.modifyandSetSpeed.Enabled = false;
                 }
             } // plane without airspeed
             else if (MainV2.comPort.MAV.param.ContainsKey("TRIM_THROTTLE") &&
@@ -2848,53 +3948,56 @@ namespace MissionPlanner.GCSViews
             {
                 try
                 {
-                    modifyandSetSpeed.Value = (decimal) (float) MainV2.comPort.MAV.param["TRIM_THROTTLE"];
+                    flightDataActions1.modifyandSetSpeed.Value = (decimal) (float) MainV2.comPort.MAV.param["TRIM_THROTTLE"];
                 }
                 catch
                 {
-                    modifyandSetSpeed.Enabled = false;
+                    flightDataActions1.modifyandSetSpeed.Enabled = false;
                 }
 
                 // percent
-                modifyandSetSpeed.ButtonText = Strings.ChangeThrottle;
+                flightDataActions1.modifyandSetSpeed.ButtonText = "Apply";
             }
 
             try
             {
                 if (MainV2.comPort.MAV.param.ContainsKey("LOITER_RAD"))
-                    modifyandSetLoiterRad.Value =
+                    flightDataActions1.modifyandSetLoiterRad.Value =
                         (decimal) ((float) MainV2.comPort.MAV.param["LOITER_RAD"] * CurrentState.multiplierdist);
             }
             catch
             {
-                modifyandSetLoiterRad.Enabled = false;
+                flightDataActions1.modifyandSetLoiterRad.Enabled = false;
             }
 
             try
             {
                 if (MainV2.comPort.MAV.param.ContainsKey("WP_LOITER_RAD"))
                 {
-                    modifyandSetLoiterRad.Value =
+                    flightDataActions1.modifyandSetLoiterRad.Value =
                         (decimal) ((float) MainV2.comPort.MAV.param["WP_LOITER_RAD"] * CurrentState.multiplierdist);
                 }
             }
             catch
             {
-                modifyandSetLoiterRad.Enabled = false;
+                flightDataActions1.modifyandSetLoiterRad.Enabled = false;
             }
         }
 
         private void FlightData_Resize(object sender, EventArgs e)
         {
-            //Gspeed;
-            //Galt;
-            //Gheading;
-            //attitudeIndicatorInstrumentControl1;
+            // Update minimum panel sizes to 25% of width on resize
+            if (MainH != null && MainH.Width > 0)
+            {
+                int minPanelSize = MainH.Width / 4;
+                MainH.Panel1MinSize = minPanelSize;
+                MainH.Panel2MinSize = minPanelSize;
+            }
         }
 
         private void flightPlannerToolStripMenuItem_Click(object sender, EventArgs e)
         {
-            foreach (Control ctl in splitContainer1.Panel2.Controls)
+            foreach (Control ctl in MapContentPanel.Controls)
             {
                 ctl.Visible = false;
             }
@@ -2905,13 +4008,13 @@ namespace MissionPlanner.GCSViews
                 {
                     MyButton but = new MyButton
                     {
-                        Location = new Point(splitContainer1.Panel2.Width / 2, 0),
+                        Location = new Point(MapContentPanel.Width / 2, 0),
                         Text = "Close"
                     };
                     but.Click += but_Click;
 
-                    splitContainer1.Panel2.Controls.Add(but);
-                    splitContainer1.Panel2.Controls.Add(sc.Control);
+                    MapContentPanel.Controls.Add(but);
+                    MapContentPanel.Controls.Add(sc.Control);
                     ThemeManager.ApplyThemeTo(sc.Control);
                     ThemeManager.ApplyThemeTo(this);
 
@@ -2978,8 +4081,8 @@ namespace MissionPlanner.GCSViews
 
         private void gimbalTrackbar_Scroll(object sender, EventArgs e)
         {
-            MainV2.comPort.setMountControl((float) trackBarPitch.Value * 100.0f, (float) trackBarRoll.Value * 100.0f,
-                (float) trackBarYaw.Value * 100.0f, false);
+            MainV2.comPort.setMountControl((float) flightDataActions1.TrackBarPitch.Value * 100.0f, (float) flightDataActions1.TrackBarRoll.Value * 100.0f,
+                (float) flightDataActions1.TrackBarYaw.Value * 100.0f, false);
         }
 
         private void gMapControl1_Click(object sender, EventArgs e)
@@ -3035,16 +4138,17 @@ namespace MissionPlanner.GCSViews
                 if (dx == 0 && dy == 0)
                     return;
 
-                double absLat = Math.Abs(gMapControl1.Position.Lat);
-                PointLatLng newCenter = gMapControl1.FromLocalToLatLng(
-                    gMapControl1.Width / 2 - dx,
-                    gMapControl1.Height / 2 - dy);
-
-                if (!double.IsNaN(newCenter.Lat) && !double.IsNaN(newCenter.Lng) &&
-                    !double.IsInfinity(newCenter.Lat) && !double.IsInfinity(newCenter.Lng))
+                // Move the drawn map by the mouse's pixels (pixel space has no pole singularity). On a rotated map
+                // the screen delta is turned back into the map's unrotated space: GMap draws it at -Bearing.
+                double x = dx, y = dy;
+                if (gMapControl1.IsRotated)
                 {
-                    gMapControl1.Position = newCenter;
+                    double bearing = gMapControl1.Bearing * Math.PI / 180;
+                    x = dx * Math.Cos(bearing) - dy * Math.Sin(bearing);
+                    y = dx * Math.Sin(bearing) + dy * Math.Cos(bearing);
                 }
+
+                OffsetMap(x, y);
 
                 // consume this step (critical for stable drag)
                 MouseDownStartLocal = e.Location;
@@ -3080,14 +4184,17 @@ namespace MissionPlanner.GCSViews
             try
             {
                 // Exception System.Runtime.InteropServices.SEHException: External component has thrown an exception.
-                TRK_zoom.Value = (float) gMapControl1.Zoom;
-                Zoomlevel.Value = Convert.ToDecimal(gMapControl1.Zoom);
+                // show where an animated zoom is heading, so a slider being dragged isn't pulled back
+                TRK_zoom.Value = (float) gMapControl1.ZoomTarget;
+                Zoomlevel.Value = Convert.ToDecimal(gMapControl1.ZoomTarget);
             }
             catch
             {
             }
 
             center.Position = gMapControl1.Position;
+
+            UpdateOverlayVisibility();
         }
 
         void gMapControl1_OnMarkerEnter(GMapMarker item)
@@ -3134,22 +4241,29 @@ namespace MissionPlanner.GCSViews
                 return;
             }
 
+            // Capture values on UI thread
             Locationwp gotohere = new Locationwp();
-
             gotohere.id = (ushort) MAVLink.MAV_CMD.WAYPOINT;
             gotohere.alt = MainV2.comPort.MAV.GuidedMode.z; // back to m
             gotohere.lat = (MouseDownStart.Lat);
             gotohere.lng = (MouseDownStart.Lng);
             gotohere.frame = MainV2.comPort.MAV.GuidedMode.frame;
 
-            try
+            // Run MAVLink command async to prevent GUI freeze
+            System.Threading.Tasks.Task.Run(() =>
             {
-                MainV2.comPort.setGuidedModeWP(gotohere);
-            }
-            catch (Exception ex)
-            {
-                CustomMessageBox.Show(Strings.CommandFailed + ex.Message, Strings.ERROR);
-            }
+                try
+                {
+                    MainV2.comPort.setGuidedModeWP(gotohere);
+                }
+                catch (Exception ex)
+                {
+                    this.BeginInvoke((Action)(() =>
+                    {
+                        CustomMessageBox.Show(Strings.CommandFailed + ex.Message, Strings.ERROR);
+                    }));
+                }
+            });
         }
 
         private void groundColorToolStripMenuItem_Click(object sender, EventArgs e)
@@ -3162,9 +4276,9 @@ namespace MissionPlanner.GCSViews
             }
             else
             {
-                // green
-                hud1.groundColor1 = Color.FromArgb(0x9b, 0xb8, 0x24);
-                hud1.groundColor2 = Color.FromArgb(0x41, 0x4f, 0x07);
+                // use theme colors
+                hud1.groundColor1 = ThemeManager.HudGroundTop;
+                hud1.groundColor2 = ThemeManager.HudGroundBot;
             }
 
             Settings.config["groundColorToolStripMenuItem"] = groundColorToolStripMenuItem.Checked.ToString();
@@ -3180,127 +4294,12 @@ namespace MissionPlanner.GCSViews
             }
         }
 
-        private void GStreamerStopToolStripMenuItem_Click(object sender, EventArgs e)
-        {
-            hudGStreamer.Stop();
-        }
-
-        private void HereLinkVideoToolStripMenuItem_Click(object sender, EventArgs e)
-        {
-            string ipaddr = "192.168.43.1";
-
-            if (Settings.Instance["herelinkip"] != null)
-                ipaddr = Settings.Instance["herelinkip"].ToString();
-
-            InputBox.Show("herelink ip", "Enter herelink ip address", ref ipaddr);
-
-            Settings.Instance["herelinkip"] = ipaddr;
-
-            string url = String.Format(
-                "rtspsrc location=rtsp://{0}:8554/fpv_stream latency=1 udp-reconnect=1 timeout=0 do-retransmission=false ! application/x-rtp ! rtph264depay ! h264parse ! queue ! avdec_h264 ! queue max-size-buffers=1 leaky=2 ! videoconvert ! video/x-raw,format=BGRx ! appsink name=outsink",
-                ipaddr);
-
-            GStreamer.GstLaunch = GStreamer.LookForGstreamer();
-
-            if (!GStreamer.GstLaunchExists)
-            {
-                GStreamerUI.DownloadGStreamer();
-
-                if (!GStreamer.GstLaunchExists)
-                {
-                    return;
-                }
-            }
-
-            GCSViews.FlightData.hudGStreamer.Start(url);
-        }
-
         private void hud_UserItem(object sender, EventArgs e)
         {
-            Form selectform = new Form
-            {
-                Name = "select",
-                Width = 50,
-                Height = 50,
-                Text = "Display This",
-                AutoSize = true,
-                StartPosition = FormStartPosition.CenterParent,
-                MaximizeBox = false,
-                MinimizeBox = false,
-                AutoScroll = true
-
-            };
-            ThemeManager.ApplyThemeTo(selectform);
-
-            object thisBoxed = MainV2.comPort.MAV.cs;
-            Type test = thisBoxed.GetType();
-
-            int max_length = 0;
-            List<(string name, string desc)> fields = new List<(string, string)>();
-
-            foreach (var field in test.GetProperties())
-            {
-                // field.Name has the field's name.
-                object fieldValue = field.GetValue(thisBoxed, null); // Get value
-                if (fieldValue == null)
-                    continue;
-
-                if (!fieldValue.IsNumber())
-                    continue;
-
-                if (field.Name.Contains("customfield"))
-                {
-                    if (CurrentState.custom_field_names.ContainsKey(field.Name))
-                    {
-                        string name = CurrentState.custom_field_names[field.Name];
-                        max_length = Math.Max(max_length, TextRenderer.MeasureText(name, selectform.Font).Width);
-                        fields.Add((field.Name, name));
-                    }
-                }
-                else
-                {
-                    max_length = Math.Max(max_length, TextRenderer.MeasureText(field.Name, selectform.Font).Width);
-                    fields.Add((field.Name, field.Name));
-                }
-            }
-
-            max_length += 15;
-            fields.Sort((a, b) => CurrentState.StringCompareTo(a.Item2, b.Item2));
-
-            int col_count = (int) (Screen.FromControl(this).Bounds.Width * 0.8f) / max_length;
-            int row_count = fields.Count / col_count + ((fields.Count % col_count == 0) ? 0 : 1);
-            int row_height = 20;
-            //selectform.MinimumSize = new Size(col_count * max_length, row_count * row_height);
-            selectform.SuspendLayout();
-            for (int i = 0; i < fields.Count; i++)
-            {
-                CheckBox chk_box = new CheckBox
-                {
-                    Text = fields[i].desc,
-                    Name = fields[i].name,
-                    Tag = "custom",
-                    Location = new Point(5 + (i / row_count) * (max_length + 5), 2 + (i % row_count) * row_height),
-                    Size = new Size(max_length, row_height),
-                    Checked = hud1.CustomItems.ContainsKey(fields[i].name),
-                    AutoSize = true
-                };
-                chk_box.CheckedChanged += chk_box_hud_UserItem_CheckedChanged;
-                if (chk_box.Checked)
-                    chk_box.BackColor = Color.Green;
-                selectform.Controls.Add(chk_box);
-            }
-
-            selectform.ResumeLayout();
-            selectform.Shown += (o, args) =>
-            {
-                selectform.Controls.ForEach(a =>
-                {
-                    if (a is CheckBox && ((CheckBox) a).Checked)
-                        ((CheckBox) a).BackColor = Color.Green;
-                });
-            };
-
-            selectform.ShowDialog(this);
+            var form = new Controls.DisplayThisForm(
+                isChecked: fieldName => hud1.CustomItems.ContainsKey(fieldName),
+                checkChangedHandler: chk_box_hud_UserItem_CheckedChanged);
+            form.ShowDialog(this);
         }
 
         private void hud1_DoubleClick(object sender, EventArgs e)
@@ -3478,7 +4477,7 @@ namespace MissionPlanner.GCSViews
             {
                 SubMainLeft.Panel1, // contains hud1
                 panel_persistent,   // might contain plugin controls
-                tabControlactions   // contains the tabs
+                _themedTabStrip     // contains the tabs
             };
 
             bool controlsEmpty = controlsToCheck.Sum(x => x.Controls.Count) == 0;
@@ -3507,7 +4506,6 @@ namespace MissionPlanner.GCSViews
 
             DateTime tunning = DateTime.Now.AddSeconds(0);
 
-            DateTime mapupdate = DateTime.Now.AddSeconds(0);
 
             DateTime vidrec = DateTime.Now.AddSeconds(0);
 
@@ -3722,6 +4720,18 @@ namespace MissionPlanner.GCSViews
                     updateBindingSource();
                     // Console.WriteLine(DateTime.Now.Millisecond + " done ");
 
+                    // Check if params were just loaded and activate configRawParams2 if visible
+                    int currentParamCount = MainV2.comPort.MAV.param.Count;
+                    if (currentParamCount > 0 && _lastParamCount == 0 && configRawParams2 != null && configRawParams2.Visible)
+                    {
+                        this.BeginInvoke((Action)(() =>
+                        {
+                            configRawParams2.InitialTreeCollapsed = true;
+                            configRawParams2.Activate();
+                        }));
+                    }
+                    _lastParamCount = currentParamCount;
+
                     // battery warning.
                     // Use speech settings only if the following parameters are not set
                     // BATT_LOW_VOLT
@@ -3803,18 +4813,26 @@ namespace MissionPlanner.GCSViews
                             "here");
                     }
 
-                    // update opengltest2
-                    if (OpenGLtest2.instance != null)
+                    // update 3D map: every vehicle with a position (disconnected, it follows the 2D map's centre).
+                    // Not while it is hidden: the terrain lookup would load back an SRTM cell the hide just freed.
+                    if (Map3D.instance != null && Map3D.instance.IsActive)
                     {
-                        OpenGLtest2.instance.rpy = new Vector3(MainV2.comPort.MAV.cs.roll,
-                            MainV2.comPort.MAV.cs.pitch,
-                            MainV2.comPort.MAV.cs.yaw);
-                        OpenGLtest2.instance.LocationCenter = new PointLatLngAlt(MainV2.comPort.MAV.cs.lat,
-                            MainV2.comPort.MAV.cs.lng, MainV2.comPort.MAV.cs.altasl / CurrentState.multiplieralt,
-                            "here");
-                        OpenGLtest2.instance.Velocity = new Vector3(MainV2.comPort.MAV.cs.vx, MainV2.comPort.MAV.cs.vy,
-                            MainV2.comPort.MAV.cs.vz);
-                        OpenGLtest2.instance.WPs = MainV2.comPort.MAV.wps.Values.Select(a => (Locationwp) a).ToList();
+                        var selectedPort = MainV2.comPort;
+                        var selected = selectedPort.MAV;
+                        var vehicles = new List<Map3D.VehicleFeed>();
+                        foreach (var port in MainV2.Comports.ToArray())
+                        {
+                            if (port?.BaseStream?.IsOpen != true)
+                                continue;
+                            foreach (var MAV in port.MAVlist)
+                                if (MAV != selected)
+                                    Add3DMapVehicle(vehicles, MAV);
+                        }
+
+                        if (selectedPort.BaseStream?.IsOpen == true && Add3DMapVehicle(vehicles, selected))
+                            Map3D.instance.WPs = selected.wps.Values.Select(a => (Locationwp) a).ToList();
+
+                        Map3D.instance.SetVehicles(vehicles);
                     }
 
                     // update vario info
@@ -3941,6 +4959,8 @@ namespace MissionPlanner.GCSViews
                             //Console.WriteLine("Doing FD WP's");
                             updateClearMissionRouteMarkers();
 
+                            UpdateWaypointDropdown();
+
                             var wps = MainV2.comPort.MAV.wps.Values.ToList();
                             if (wps.Count >= 1)
                             {
@@ -3955,39 +4975,53 @@ namespace MissionPlanner.GCSViews
                                         MainV2.comPort.MAV.cs.PlannedHomeLocation.Alt / CurrentState.multiplieralt, "H");
                                 }
 
-                                var wpOverlay = new WPOverlay();
+                                GMapOverlay activeOverlay;
+                                List<PointLatLngAlt> activePointlist;
 
+                                if (Settings.Instance.GetBoolean("UseWPOverlay2", true))
                                 {
+                                    var wpOverlay2 = new WPOverlay2()
+                                    {
+                                        VehicleClass = MainV2.comPort.MAV.cs.vehicleClass,
+                                        ShowPlusMarkers = false,
+                                    };
+                                    activeOverlay = wpOverlay2.overlay;
+                                    activePointlist = wpOverlay2.pointlist;
+
                                     List<Locationwp> mission_items;
                                     mission_items = MainV2.comPort.MAV.wps.Values.Select(a => (Locationwp) a).ToList();
                                     mission_items.RemoveAt(0);
 
-                                    if (wps.Count == 1)
-                                    {
-                                        wpOverlay.CreateOverlay(homeplla,
-                                            mission_items,
-                                            0 / CurrentState.multiplieralt, 0 / CurrentState.multiplieralt,
-                                            CurrentState.multiplieralt);
-                                    }
-                                    else
-                                    {
-                                        wpOverlay.CreateOverlay(homeplla,
-                                            mission_items,
-                                            0 / CurrentState.multiplieralt, 0 / CurrentState.multiplieralt,
-                                            CurrentState.multiplieralt);
+                                    wpOverlay2.CreateOverlay(homeplla,
+                                        mission_items,
+                                        0 / CurrentState.multiplieralt, 0 / CurrentState.multiplieralt,
+                                        CurrentState.multiplieralt);
+                                }
+                                else
+                                {
+                                    var wpOverlay = new WPOverlay();
+                                    activeOverlay = wpOverlay.overlay;
+                                    activePointlist = wpOverlay.pointlist;
 
-                                    }
+                                    List<Locationwp> mission_items;
+                                    mission_items = MainV2.comPort.MAV.wps.Values.Select(a => (Locationwp) a).ToList();
+                                    mission_items.RemoveAt(0);
+
+                                    wpOverlay.CreateOverlay(homeplla,
+                                        mission_items,
+                                        0 / CurrentState.multiplieralt, 0 / CurrentState.multiplieralt,
+                                        CurrentState.multiplieralt);
                                 }
 
-                                var existing = gMapControl1.Overlays.Where(a => a.Id == wpOverlay.overlay.Id).ToList();
+                                var existing = gMapControl1.Overlays.Where(a => a.Id == activeOverlay.Id).ToList();
                                 foreach (var b in existing)
                                 {
                                     gMapControl1.Overlays.Remove(b);
                                 }
 
-                                gMapControl1.Overlays.Insert(1, wpOverlay.overlay);
+                                gMapControl1.Overlays.Insert(1, activeOverlay);
 
-                                wpOverlay.overlay.ForceUpdate();
+                                activeOverlay.ForceUpdate();
 
                                 try
                                 {
@@ -3995,10 +5029,10 @@ namespace MissionPlanner.GCSViews
 
                                     var i = -1;
                                     var travdist = 0.0;
-                                    if (wpOverlay.pointlist.Count > 0)
+                                    if (activePointlist.Count > 0)
                                     {
-                                        var lastplla = wpOverlay.pointlist.Where(a => a != null).FirstOrDefault();
-                                        foreach (var plla in wpOverlay.pointlist)
+                                        var lastplla = activePointlist.Where(a => a != null).FirstOrDefault();
+                                        foreach (var plla in activePointlist)
                                         {
                                             i++;
                                             if (plla == null)
@@ -4342,23 +5376,46 @@ namespace MissionPlanner.GCSViews
                                     if (adsbplane == null || pllau == null)
                                         return;
 
+                                    string typeCategory = "";
+                                    if (pllau.Type != "") {
+                                        typeCategory = pllau.Type + " / ";
+                                    }
+                                    typeCategory += pllau.GetCategoryFriendlyString();
+
                                     adsbplane.ToolTipText = "ICAO: " + pllau.Tag + "\n" +
                                                             "Callsign: " + pllau.CallSign + "\n" +
-                                                            "Squawk: " + pllau.Squawk.ToString("X4") + "\n" +
+                                                            "Type/Category: " + typeCategory + "\n" +
+                                                            "Squawk: " + pllau.Squawk.ToString() + "\n" +
                                                             "Alt: " + (pllau.Alt * CurrentState.multiplieralt).ToString("0") + " " + CurrentState.AltUnit + "\n" +
                                                             "Speed: " + (pllau.Speed / 100 /* cm to m */ * CurrentState.multiplierspeed).ToString("0") + " " + CurrentState.SpeedUnit + "\n" +
                                                             "VSpeed: " + (pllau.VerticalSpeed / 100 /* cm to m */ * CurrentState.multiplierspeed).ToString("F1") + " " + CurrentState.SpeedUnit + "\n" +
-                                                            "Heading: " + pllau.Heading.ToString("0") + "°";
-                                    // Add distance
+                                                            "Heading: " + pllau.Heading.ToString("0") + "°" +
+                                                            (pllau.IsOnGround ? " (On Ground)" : "") + "\n";
+                                    // Add distance and altitude delta
                                     if (MainV2.comPort.MAV.cs.Location.Lat != 0 && MainV2.comPort.MAV.cs.Location.Lng != 0)
-                                        adsbplane.ToolTipText += "\n" + "Distance: " + (pllau.GetDistance(MainV2.comPort.MAV.cs.Location) * CurrentState.multiplierdist).ToString("0") + " " + CurrentState.DistanceUnit;
+                                    {
+                                        double distanceM = pllau.GetDistance(MainV2.comPort.MAV.cs.Location);
+                                        string distanceStr;
+                                        if (distanceM >= 1000)
+                                            distanceStr = (distanceM / 1000).ToString("0.#") + " km";
+                                        else
+                                            distanceStr = (distanceM * CurrentState.multiplierdist).ToString("0") + " " + CurrentState.DistanceUnit;
+                                        adsbplane.ToolTipText += "\n" + "Distance: " + distanceStr;
+                                        // Altitude delta (ADSB plane alt - my alt), positive means ADSB plane is above
+                                        double altDelta = (pllau.Alt - MainV2.comPort.MAV.cs.alt) * CurrentState.multiplieralt;
+                                        string altDeltaStr = (altDelta >= 0 ? "+" : "") + altDelta.ToString("0");
+                                        adsbplane.ToolTipText += "\n" + "Alt Delta: " + altDeltaStr + " " + CurrentState.AltUnit;
+                                    }
                                     // Add collision threat level
                                     if (pllau.ThreatLevel != MAVLink.MAV_COLLISION_THREAT_LEVEL.NONE)
                                         adsbplane.ToolTipText += "\n" + "Collision risk: " + (pllau.ThreatLevel == MAVLink.MAV_COLLISION_THREAT_LEVEL.LOW ? "Warning" : "Danger");
                                     adsbplane.ToolTipMode = MarkerTooltipMode.OnMouseOver;
-                                    adsbplane.Position = pllau;
+                                    // Carried forward between feed updates so the plane moves smoothly.
+                                    adsbplane.Position = pllau.Predict(DateTime.Now);
                                     adsbplane.heading = pllau.Heading;
                                     adsbplane.Tag = pllau;
+                                    adsbplane.EmitterCategory = pllau.GetEmitterCategory();
+                                    adsbplane.IsOnGround = pllau.IsOnGround;
 
                                     if (((DateTime) pllau.Time) > DateTime.Now.AddSeconds(-30))
                                     {
@@ -4390,14 +5447,7 @@ namespace MissionPlanner.GCSViews
                             // add primary route icon
 
                             // draw guide mode point for only main mav
-                            if (MainV2.comPort.MAV.cs.mode.ToLower() == "guided" &&
-                                MainV2.comPort.MAV.GuidedMode.x != 0)
-                            {
-                                FlightPlanner.addpolygonmarker(this, "Guided Mode", MainV2.comPort.MAV.GuidedMode.y / 1e7,
-                                    MainV2.comPort.MAV.GuidedMode.x / 1e7, (int) MainV2.comPort.MAV.GuidedMode.z,
-                                    Color.Blue,
-                                    routes);
-                            }
+                            FlightPlanner.UpdateGuidedMarker(this, routes);
 
                             // draw all icons for all connected mavs
                             foreach (var port in MainV2.Comports.ToArray())
@@ -4417,11 +5467,10 @@ namespace MissionPlanner.GCSViews
                             // Draw the active aircraft
                             addMAVMarker(MainV2.comPort.MAV);
 
-                            if (route.Points.Count == 0 || route.Points[route.Points.Count - 1].Lat != 0 &&
-                                (mapupdate.AddSeconds(3) < DateTime.Now) && CHK_autopan.Checked)
+                            // autopan follows the vehicle every frame (AutoPanTick) rather than jumping here
+                            if (route.Points.Count == 0)
                             {
                                 updateMapPosition(currentloc);
-                                mapupdate = DateTime.Now;
                             }
 
                             if (route.Points.Count == 1 && gMapControl1.Zoom == 3) // 3 is the default load zoom
@@ -4552,24 +5601,15 @@ namespace MissionPlanner.GCSViews
 
         private void Messagetabtimer_Tick(object sender, EventArgs e)
         {
-            var messagetime = MainV2.comPort.MAV.cs.messages.LastOrDefault().time;
-            if (messagecount != messagetime.toUnixTime())
+            // MessagesList works out whether anything changed. Gating on the newest message's second here missed
+            // messages that arrived in the same second as the last update.
+            try
             {
-                try
-                {
-                    StringBuilder message = new StringBuilder();
-                    MainV2.comPort.MAV.cs.messages.ForEach(x =>
-                    {
-                        message.Insert(0, x.Item1 + " : " + x.Item2 + "\r\n");
-                    });
-                    txt_messagebox.Text = message.ToString();
-
-                    messagecount = messagetime.toUnixTime();
-                }
-                catch (Exception ex)
-                {
-                    log.Error(ex);
-                }
+                messagesList1.UpdateMessages(MainV2.comPort.MAV.cs.messages);
+            }
+            catch (Exception ex)
+            {
+                log.Error(ex);
             }
 
             coords1.AltUnit = CurrentState.AltUnit;
@@ -4577,7 +5617,7 @@ namespace MissionPlanner.GCSViews
 
         private void modifyandSetAlt_Click(object sender, EventArgs e)
         {
-            int newalt = (int) modifyandSetAlt.Value;
+            int newalt = (int) flightDataActions1.modifyandSetAlt.Value;
             try
             {
                 MainV2.comPort.setNewWPAlt(new Locationwp {alt = newalt / CurrentState.multiplieralt});
@@ -4590,7 +5630,7 @@ namespace MissionPlanner.GCSViews
 
         private void modifyandSetLoiterRad_Click(object sender, EventArgs e)
         {
-            int newrad = (int) modifyandSetLoiterRad.Value;
+            int newrad = (int) flightDataActions1.modifyandSetLoiterRad.Value;
 
             try
             {
@@ -4607,7 +5647,7 @@ namespace MissionPlanner.GCSViews
             try
             {
                 await MainV2.comPort.doCommandAsync(MainV2.comPort.MAV.sysid, MainV2.comPort.MAV.compid,
-                        MAVLink.MAV_CMD.DO_CHANGE_SPEED, 0, (float) modifyandSetSpeed.Value, 0, 0, 0, 0, 0)
+                        MAVLink.MAV_CMD.DO_CHANGE_SPEED, 0, (float) flightDataActions1.modifyandSetSpeed.Value, 0, 0, 0, 0, 0)
                     .ConfigureAwait(true);
             }
             catch
@@ -4623,6 +5663,66 @@ namespace MissionPlanner.GCSViews
         void mymap_Paint(object sender, PaintEventArgs e)
         {
             distanceBar1.DoPaintRemote(e);
+            _mapScaleBar?.DoPaintRemote(e, gMapControl1);
+            DrawZoomButtons(e);
+            _legendButton.Draw(e.Graphics, LegendArea());
+        }
+
+        /// <summary>
+        /// The part of the map the legend button takes its corner from: left of the zoom slider, which sits on
+        /// top of the map down its right edge.
+        /// </summary>
+        private Size LegendArea()
+        {
+            int right = gMapControl1.Width;
+            if (TRK_zoom.Visible && TRK_zoom.Parent != null)
+                right = Math.Min(right, gMapControl1.PointToClient(TRK_zoom.Parent.PointToScreen(TRK_zoom.Location)).X);
+            return new Size(right, gMapControl1.Height);
+        }
+
+        private Rectangle GetZoomInRect()
+        {
+            int bottom = gMapControl1.Height - 20;
+            return new Rectangle(8, bottom - 26, 26, 26);
+        }
+
+        private Rectangle GetZoomOutRect()
+        {
+            int bottom = gMapControl1.Height - 20;
+            return new Rectangle(36, bottom - 26, 26, 26);
+        }
+
+        private void DrawZoomButtons(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+
+            var zoomInRect = GetZoomInRect();
+            var zoomOutRect = GetZoomOutRect();
+
+            // Draw zoom in button
+            using (var bgBrush = new SolidBrush(_zoomInHover ? Color.FromArgb(0xAA, 0x00, 0x00, 0x00) : Color.FromArgb(0x88, 0x00, 0x00, 0x00)))
+            {
+                g.FillRectangle(bgBrush, zoomInRect);
+            }
+            using (var font = new Font("Segoe UI", 12f, FontStyle.Bold))
+            using (var brush = new SolidBrush(Color.White))
+            {
+                var size = g.MeasureString("+", font);
+                g.DrawString("+", font, brush, zoomInRect.X + (zoomInRect.Width - size.Width) / 2, zoomInRect.Y + (zoomInRect.Height - size.Height) / 2);
+            }
+
+            // Draw zoom out button
+            using (var bgBrush = new SolidBrush(_zoomOutHover ? Color.FromArgb(0xAA, 0x00, 0x00, 0x00) : Color.FromArgb(0x88, 0x00, 0x00, 0x00)))
+            {
+                g.FillRectangle(bgBrush, zoomOutRect);
+            }
+            using (var font = new Font("Segoe UI", 12f, FontStyle.Bold))
+            using (var brush = new SolidBrush(Color.White))
+            {
+                var size = g.MeasureString("−", font);
+                g.DrawString("−", font, brush, zoomOutRect.X + (zoomOutRect.Width - size.Width) / 2, zoomOutRect.Y + (zoomOutRect.Height - size.Height) / 2);
+            }
         }
 
         void NoFly_NoFlyEvent(object sender, NoFly.NoFly.NoFlyEventArgs e)
@@ -4630,6 +5730,8 @@ namespace MissionPlanner.GCSViews
             BeginInvoke((Action) delegate
             {
                 gMapControl1.Overlays.Add(e.NoFlyZones);
+                _noFlyOverlay = e.NoFlyZones;
+                UpdateOverlayVisibility();
             });
         }
 
@@ -4730,124 +5832,53 @@ namespace MissionPlanner.GCSViews
             if (MainV2.DisplayConfiguration.lockQuickView)
                 return;
 
-            QuickView qv = (QuickView) sender;
-
-            Form selectform = new Form
-            {
-                Name = "select",
-                Width = MainV2.instance.Width - 100,
-                Height = MainV2.instance.Height - 100,
-                Text = "Display This",
-                AutoSize = false,
-                StartPosition = FormStartPosition.CenterParent,
-                MaximizeBox = false,
-                MinimizeBox = false,
-                AutoScroll = true,
-                FormBorderStyle = FormBorderStyle.FixedDialog
-
-            };
-            ThemeManager.ApplyThemeTo(selectform);
-
-            object thisBoxed = MainV2.comPort.MAV.cs;
-            Type test = thisBoxed.GetType();
-
-            int max_length = 0;
-            List<(string name, string desc)> fields = new List<(string, string)>();
-
-            foreach (var field in test.GetProperties())
-            {
-                // field.Name has the field's name.
-                object fieldValue = field.GetValue(thisBoxed, null); // Get value
-                if (fieldValue == null)
-                    continue;
-
-                if (!fieldValue.IsNumber())
-                {
-                    if(fieldValue is bool)
-                    {
-                        fieldValue = ((bool)fieldValue) == true ? 1 : 0;
-                    }
-                    else
-                        continue;
-                }
-
-                if (field.Name.Contains("customfield"))
-                {
-                    if (CurrentState.custom_field_names.ContainsKey(field.Name))
-                    {
-                        string name = CurrentState.custom_field_names[field.Name];
-                        max_length = Math.Max(max_length, TextRenderer.MeasureText(name, selectform.Font).Width);
-                        fields.Add((field.Name, name));
-                    }
-                }
-                else
-                {
-                    var fieldDesc = MainV2.comPort.MAV.cs.GetFieldDesc(field.Name);
-                    max_length = Math.Max(max_length, TextRenderer.MeasureText(fieldDesc, selectform.Font).Width);
-                    fields.Add((field.Name, fieldDesc));
-                }
-            }
-
-            max_length += 25;
-            fields.Sort((a, b) => a.Item2.CompareTo(b.Item2));
-
-            int col_count = (int) (Screen.FromControl(this).Bounds.Width * 0.8f) / max_length;
-            int row_count = fields.Count / col_count + ((fields.Count % col_count == 0) ? 0 : 1);
-            int row_height = 20;
-            //selectform.MinimumSize = new Size(col_count * max_length, row_count * row_height);
-            selectform.SuspendLayout();
-            for (int i = 0; i < fields.Count; i++)
-            {
-                CheckBox chk_box = new CheckBox
-                {
-                    // dont change to ToString() = null exception
-                    Checked = qv.Tag != null && qv.Tag.ToString() == fields[i].name,
-                    Text = fields[i].desc,
-                    Name = fields[i].name,
-                    Tag = qv,
-                    Location = new Point(5 + (i / row_count) * (max_length + 5), 2 + (i % row_count) * row_height),
-                    Size = new Size(max_length, row_height),
-                    AutoSize = true
-                };
-                chk_box.CheckedChanged += chk_box_quickview_CheckedChanged;
-                if (chk_box.Checked)
-                    chk_box.BackColor = Color.Green;
-                selectform.Controls.Add(chk_box);
-            }
-
-            selectform.ResumeLayout();
-
-            selectform.Shown += (o, args) =>
-            {
-                selectform.Controls.ForEach(a =>
-                {
-                    if (a is CheckBox && ((CheckBox) a).Checked)
-                        ((CheckBox) a).BackColor = Color.Green;
-                });
-            };
-
-            selectform.ShowDialog(this);
+            new QuickViewOptions((QuickView)sender).ShowDialog();
+            ThemeManager.ApplyThemeTo(tabQuick); // Reset color to theme default if needed
+            Activate(); // Update new settings
         }
 
-        private void recordHudToAVIToolStripMenuItem_Click(object sender, EventArgs e)
+        /// <summary>
+        /// Whether the HUD, with its video, is being recorded to an AVI in the log folder.
+        /// </summary>
+        public bool IsHudRecording => aviwriter != null;
+
+        /// <summary>
+        /// Starts recording the HUD, with its video, to a new AVI in the log folder.
+        /// </summary>
+        public void StartHudRecording()
         {
-            stopRecordToolStripMenuItem_Click(sender, e);
+            StopHudRecording();
 
-            CustomMessageBox.Show("Output avi will be saved to the log folder");
-
-            aviwriter = new AviWriter();
+            var writer = new AviWriter();
             try
             {
                 Directory.CreateDirectory(Settings.Instance.LogDir);
-                aviwriter.avi_start(Settings.Instance.LogDir + Path.DirectorySeparatorChar +
-                                    DateTime.Now.ToString("yyyy-MM-dd HH-mm-ss") + ".avi");
-
-                recordHudToAVIToolStripMenuItem.Text = "Recording";
+                writer.avi_start(Settings.Instance.LogDir + Path.DirectorySeparatorChar +
+                                 DateTime.Now.ToString("yyyy-MM-dd HH-mm-ss") + ".avi");
+                aviwriter = writer;
             }
             catch (UnauthorizedAccessException ex)
             {
                 CustomMessageBox.Show(ex.Message, Strings.ERROR);
             }
+        }
+
+        /// <summary>
+        /// Stops the HUD recording, if there is one, and closes its file.
+        /// </summary>
+        public void StopHudRecording()
+        {
+            try
+            {
+                if (aviwriter != null)
+                    aviwriter.avi_close();
+            }
+            catch (Exception ex)
+            {
+                CustomMessageBox.Show(Strings.ERROR + " " + ex, Strings.ERROR);
+            }
+
+            aviwriter = null;
         }
 
         /// <summary>
@@ -4911,12 +5942,6 @@ namespace MissionPlanner.GCSViews
             scriptrunning = false;
         }
 
-        private void russianHudToolStripMenuItem_Click(object sender, EventArgs e)
-        {
-            hud1.Russian = !hud1.Russian;
-            Settings.Instance["russian_hud"] = hud1.Russian.ToString();
-        }
-
         private void saveFileToolStripMenuItem_Click(object sender, EventArgs e)
         {
             POI.POISave();
@@ -4926,7 +5951,7 @@ namespace MissionPlanner.GCSViews
         {
             string answer = "";
 
-            foreach (TabPage tabPage in tabControlactions.TabPages)
+            foreach (TabPage tabPage in _themedTabStrip.TabPages)
             {
                 answer += tabPage.Name + ";";
             }
@@ -4962,6 +5987,7 @@ namespace MissionPlanner.GCSViews
         private void setAspectRatioToolStripMenuItem_Click(object sender, EventArgs e)
         {
             hud1.SixteenXNine = !hud1.SixteenXNine;
+            Settings.Instance["HUD_SixteenXNine"] = hud1.SixteenXNine.ToString();
             hud1.doResize();
         }
 
@@ -4987,45 +6013,6 @@ namespace MissionPlanner.GCSViews
             };
 
             MainV2.comPort.sendPacket(go, MainV2.comPort.MAV.sysid, MainV2.comPort.MAV.compid);
-        }
-
-        private void setGStreamerSourceToolStripMenuItem_Click(object sender, EventArgs e)
-        {
-            string url = Settings.Instance["gstreamer_url"] != null
-                ? Settings.Instance["gstreamer_url"]
-                : @"videotestsrc ! video/x-raw, width=1280, height=720, framerate=30/1 ! videoconvert ! video/x-raw,format=BGRA ! appsink name=outsink";
-
-            if (DialogResult.OK == InputBox.Show("GStreamer url",
-                "Enter the source pipeline\nEnsure the final payload is ! videoconvert ! video/x-raw,format=BGRA ! appsink name=outsink",
-                ref url))
-            {
-                Settings.Instance["gstreamer_url"] = url;
-
-                GStreamer.GstLaunch = GStreamer.LookForGstreamer();
-
-                if (!GStreamer.GstLaunchExists)
-                {
-                    GStreamerUI.DownloadGStreamer();
-
-                    if (!GStreamer.GstLaunchExists)
-                    {
-                        return;
-                    }
-                }
-
-                try
-                {
-                    hudGStreamer.Start(url);
-                }
-                catch (Exception ex)
-                {
-                    CustomMessageBox.Show(ex.ToString(), Strings.ERROR);
-                }
-            }
-            else
-            {
-                hudGStreamer.Stop();
-            }
         }
 
         private async void setHomeHereToolStripMenuItem_Click(object sender, EventArgs e)
@@ -5068,154 +6055,54 @@ namespace MissionPlanner.GCSViews
             BeginInvoke((Action) delegate { gMapControl1.Bearing = (int) ((MainV2.comPort.MAV.cs.yaw + 360) % 360); });
         }
 
-        private void setMJPEGSourceToolStripMenuItem_Click(object sender, EventArgs e)
-        {
-            string url = Settings.Instance["mjpeg_url"] != null
-                ? Settings.Instance["mjpeg_url"]
-                : @"http://127.0.0.1:56781/map.jpg";
-
-            if (DialogResult.OK == InputBox.Show("Mjpeg url", "Enter the url to the mjpeg source url", ref url))
-            {
-                Settings.Instance["mjpeg_url"] = url;
-
-                CaptureMJPEG.Stop();
-
-                CaptureMJPEG.URL = url;
-
-                CaptureMJPEG.runAsync();
-            }
-            else
-            {
-                CaptureMJPEG.Stop();
-            }
-        }
-
         private void setQuickViewRowsCols(string cols, string rows)
         {
-            tableLayoutPanelQuick.PerformLayout();
             tableLayoutPanelQuick.SuspendLayout();
+
+            // Clear all existing controls
+            tableLayoutPanelQuick.Controls.Clear();
+
             tableLayoutPanelQuick.ColumnCount = Math.Max(1, int.Parse(cols));
             tableLayoutPanelQuick.RowCount = Math.Max(1, int.Parse(rows));
 
-            Settings.Instance["quickViewRows"] = tableLayoutPanelQuick.RowCount.ToString();
-            Settings.Instance["quickViewCols"] = tableLayoutPanelQuick.ColumnCount.ToString();
+            Settings.Instance["dashboardRows"] = tableLayoutPanelQuick.RowCount.ToString();
+            Settings.Instance["dashboardCols"] = tableLayoutPanelQuick.ColumnCount.ToString();
 
-            int total = tableLayoutPanelQuick.ColumnCount * tableLayoutPanelQuick.RowCount;
-
-            // clean up extra
-            var ctls = tableLayoutPanelQuick.Controls.Select(a => (Control) a).ToList();
-            // remove those in row/cols outside our selection
-            ctls.Select(a =>
-            {
-                try
-                {
-                    if (a == null)
-                        return default(TableLayoutPanelCellPosition);
-                    var pos = tableLayoutPanelQuick.GetPositionFromControl((Control) a);
-                    if (pos.Column >= tableLayoutPanelQuick.ColumnCount)
-                    {
-                        tableLayoutPanelQuick.Controls.Remove((Control) a);
-                    }
-                    else if (pos.Row >= tableLayoutPanelQuick.RowCount)
-                    {
-                        tableLayoutPanelQuick.Controls.Remove((Control) a);
-                    }
-
-                    return pos;
-                }
-                catch (Exception ex)
-                {
-                    log.Error(ex);
-                    return default(TableLayoutPanelCellPosition);
-                }
-            }).ToList();
-            //randomiser for colors
+            // Randomizer for colors
             Random random = new Random();
-            var controlCount = tableLayoutPanelQuick.Controls;
-            ////if the amount on the quickView Tab decreases, clear the colors List
-            if ((controlCount.Count <= total || controlCount.Count >= total) && listQuickView.Count() % 16 == 0)
+
+            // Create controls for each cell
+            int controlNum = 1;
+            for (int row = 0; row < tableLayoutPanelQuick.RowCount; row++)
             {
-                listQuickView.Clear();
-            }
-            // add extra
-            while (total > tableLayoutPanelQuick.Controls.Count)
-            {
-                //Variable to Set the name of the quickView Control/s
-                var NameQuickView = "quickView" +  (controlCount.Count + 1);
-
-                //if the 9 colors are equal in each list, then reset the colors in listQV
-                if ((listQuickView.ToList().OrderBy(x => Name) == colorsForDefaultQuickView.ToList().OrderBy(x => Name)) || (listQuickView.Count == colorsForDefaultQuickView.Length))
+                for (int col = 0; col < tableLayoutPanelQuick.ColumnCount; col++)
                 {
-                    listQuickView.Clear();
-                }
+                    var randomColor = colorsForDefaultQuickView[random.Next(colorsForDefaultQuickView.Length)];
 
-                //Generate a random color
-                var randomColorQuickView = colorsForDefaultQuickView[random.Next(colorsForDefaultQuickView.Length)];
-
-                //If the list contains the random color and the listQV list contains more than one item, exclude the color from the next color to be chosen
-                if (listQuickView.Contains(randomColorQuickView) && listQuickView.ToList().Count() > 1)
-                {
-                    //Change random color to be the next available color
-                    var differentColorQuickView = colorsForDefaultQuickView[random.Next(colorsForDefaultQuickView.Length)];
-                    //Variable to find the items that are in colorsForDefault array, but are not in ListQV list
-                    var colorsRemaining = colorsForDefaultQuickView.Except(listQuickView);
-
-                    //if differentColor is the same as randomColor, then select the next item in the list of colors which are still available to be chosen from.
-                    if (randomColorQuickView == differentColorQuickView)
+                    var QV = new QuickView()
                     {
-                        //make differentColor the next availaible color in the list of colors which are not yet in the listQV list
-                        differentColorQuickView = colorsRemaining.FirstOrDefault();
-                    }
-                    //if randomColor is not equal to differentColor, and check if either color is contained in the list of colors(listQV)
-                    if (randomColorQuickView != differentColorQuickView && (listQuickView.Contains(differentColorQuickView) || listQuickView.Contains(randomColorQuickView)))
-                    {
-                        //if differentColor and randomColor are both in the listQV list, then get the next color of remaining colors which have not yet been used
-                        if ((listQuickView.Contains(differentColorQuickView) && listQuickView.Contains(randomColorQuickView)))
-                        {
-                            //assign the next color available to the differentColorVariable
-                            differentColorQuickView = colorsRemaining.FirstOrDefault();
-                        }
-                        else
-                        {
-                            differentColorQuickView = colorsRemaining.FirstOrDefault();
-                        }
-                    }
-                    //assign the differentColor to randomColor
-                    randomColorQuickView = differentColorQuickView;
-                    //add the new randomColor into the list of colors(listQV)
-                    listQuickView.Add(randomColorQuickView);
-                    //if the list does not yet contain the randomColor, then add the random color into the list(listQV)
-                    if (!listQuickView.Contains(randomColorQuickView))
-                    {
-                        listQuickView.Add(randomColorQuickView);
-                    }
-                }
-                //if the random color is not in the list of Colors, then add it to the list
-                else if (!listQuickView.Contains(randomColorQuickView))
-                {
-                    //add the color to a list
-                    listQuickView.Add(randomColorQuickView);
-                }
-                //assigning the Name and NumberColor accordingly.
-                var QV = new QuickView()
-                {
-                    Name = NameQuickView,
-                    numberColor = randomColorQuickView,
-                };
-                if (!MainV2.DisplayConfiguration.lockQuickView)
-                    QV.DoubleClick += quickView_DoubleClick;
-                QV.ContextMenuStrip = contextMenuStripQuickView;
-                QV.Dock = DockStyle.Fill;
-                QV.numberColorBackup = QV.numberColor;
-                QV.number = 0;
+                        Name = "quickView" + controlNum,
+                        numberColor = randomColor,
+                    };
+                    controlNum++;
 
-                tableLayoutPanelQuick.Controls.Add(QV);
-                QV.Invalidate();
-            }
-            //clear the listQV when the count of the list is divisible by 16
-            if (listQuickView.ToList().Count % 16 == 0)
-            {
-                listQuickView.Clear();
+                    if (!MainV2.DisplayConfiguration.lockQuickView)
+                        QV.DoubleClick += quickView_DoubleClick;
+                    QV.ContextMenuStrip = contextMenuStripQuickView;
+                    QV.Dock = DockStyle.Fill;
+                    QV.numberColorBackup = QV.numberColor;
+                    QV.number = 0;
+                    QV.IsConnected = MainV2.comPort.BaseStream?.IsOpen == true;
+
+                    // Enable drag and drop for rearranging
+                    QV.AllowDrop = true;
+                    QV.MouseDown += QuickView_MouseDown;
+                    QV.MouseMove += QuickView_MouseMove;
+                    QV.DragEnter += QuickView_DragEnter;
+                    QV.DragDrop += QuickView_DragDrop;
+
+                    tableLayoutPanelQuick.Controls.Add(QV, col, row);
+                }
             }
             for (int i = 0; i < tableLayoutPanelQuick.ColumnCount; i++)
             {
@@ -5258,10 +6145,10 @@ namespace MissionPlanner.GCSViews
         {
             string cols = "2", rows = "3";
 
-            if (Settings.Instance["quickViewRows"] != null)
+            if (Settings.Instance["dashboardRows"] != null)
             {
-                rows = Settings.Instance["quickViewRows"];
-                cols = Settings.Instance["quickViewCols"];
+                rows = Settings.Instance["dashboardRows"];
+                cols = Settings.Instance["dashboardCols"];
             }
 
             if (InputBox.Show("Columns", "Enter number of columns to have.", ref cols) == DialogResult.OK)
@@ -5276,65 +6163,633 @@ namespace MissionPlanner.GCSViews
             }
         }
 
-        private void startCameraToolStripMenuItem_Click(object sender, EventArgs e)
+        #region QuickView Drag and Drop / Move
+
+        // Form that allows mouse events to pass through (click-through)
+        private class DragPreviewForm : Form
         {
-            if (MainV2.MONO)
-                return;
-            if (MainV2.cam == null)
+            protected override CreateParams CreateParams
             {
-                try
+                get
                 {
-                    MainV2.cam = new Capture(Settings.Instance.GetInt32("video_device"), new AMMediaType());
-
-                    MainV2.cam.Start();
-
-                    MainV2.cam.camimage += new CamImage(cam_camimage);
-                }
-                catch (Exception ex)
-                {
-                    CustomMessageBox.Show("Camera Fail: " + ex.ToString(), Strings.ERROR);
+                    const int WS_EX_TRANSPARENT = 0x20;
+                    const int WS_EX_LAYERED = 0x80000;
+                    CreateParams cp = base.CreateParams;
+                    cp.ExStyle |= WS_EX_TRANSPARENT | WS_EX_LAYERED;
+                    return cp;
                 }
             }
         }
 
-        private void stopRecordToolStripMenuItem_Click(object sender, EventArgs e)
+        private void EnableQuickViewDragDrop()
         {
-            recordHudToAVIToolStripMenuItem.Text = "Start Recording";
+            foreach (Control ctrl in tableLayoutPanelQuick.Controls)
+            {
+                if (ctrl is QuickView qv)
+                {
+                    qv.AllowDrop = true;
+                    qv.MouseDown -= QuickView_MouseDown;
+                    qv.MouseMove -= QuickView_MouseMove;
+                    qv.DragEnter -= QuickView_DragEnter;
+                    qv.DragDrop -= QuickView_DragDrop;
+                    qv.MouseDown += QuickView_MouseDown;
+                    qv.MouseMove += QuickView_MouseMove;
+                    qv.DragEnter += QuickView_DragEnter;
+                    qv.DragDrop += QuickView_DragDrop;
+                }
+            }
+        }
+
+        private void QuickView_MouseDown(object sender, MouseEventArgs e)
+        {
+            if (MainV2.DisplayConfiguration.lockQuickView)
+                return;
+
+            if (e.Button == MouseButtons.Left)
+            {
+                _draggedQuickView = sender as QuickView;
+                _dragStartPoint = e.Location;
+            }
+        }
+
+        private void QuickView_MouseMove(object sender, MouseEventArgs e)
+        {
+            if (MainV2.DisplayConfiguration.lockQuickView)
+                return;
+
+            if (_draggedQuickView != null && e.Button == MouseButtons.Left)
+            {
+                // Check if we've moved far enough to start a drag
+                if (Math.Abs(e.X - _dragStartPoint.X) > 10 || Math.Abs(e.Y - _dragStartPoint.Y) > 10)
+                {
+                    // Create visual preview that follows cursor
+                    CreateDragPreview(_draggedQuickView);
+
+                    _draggedQuickView.DoDragDrop(_draggedQuickView, DragDropEffects.Move);
+
+                    // Clean up preview after drag ends
+                    DisposeDragPreview();
+                    _draggedQuickView = null;
+                }
+            }
+        }
+
+        private void CreateDragPreview(QuickView source)
+        {
+            if (_dragPreviewForm != null)
+                return;
+
+            _dragPreviewForm = new DragPreviewForm
+            {
+                FormBorderStyle = FormBorderStyle.None,
+                ShowInTaskbar = false,
+                TopMost = true,
+                Size = source.Size,
+                Opacity = 0.7,
+                StartPosition = FormStartPosition.Manual,
+                BackColor = source.BackColor
+            };
+
+            // Take a bitmap snapshot of the QuickView
+            using (Bitmap bmp = new Bitmap(source.Width, source.Height))
+            {
+                source.DrawToBitmap(bmp, new Rectangle(0, 0, source.Width, source.Height));
+                _dragPreviewForm.BackgroundImage = new Bitmap(bmp);
+                _dragPreviewForm.BackgroundImageLayout = ImageLayout.Stretch;
+            }
+
+            // Position at cursor
+            var cursorPos = Cursor.Position;
+            _dragPreviewForm.Location = new Point(cursorPos.X - source.Width / 2, cursorPos.Y - source.Height / 2);
+            _dragPreviewForm.Show();
+
+            // Use a timer to update position during drag
+            _dragPreviewTimer = new System.Windows.Forms.Timer();
+            _dragPreviewTimer.Interval = 16; // ~60fps
+            _dragPreviewTimer.Tick += DragPreviewTimer_Tick;
+            _dragPreviewTimer.Start();
+        }
+
+        private void DragPreviewTimer_Tick(object sender, EventArgs e)
+        {
+            if (_dragPreviewForm != null && !_dragPreviewForm.IsDisposed)
+            {
+                var cursorPos = Cursor.Position;
+                _dragPreviewForm.Location = new Point(
+                    cursorPos.X - _dragPreviewForm.Width / 2,
+                    cursorPos.Y - _dragPreviewForm.Height / 2);
+            }
+        }
+
+        private void DisposeDragPreview()
+        {
+            if (_dragPreviewTimer != null)
+            {
+                _dragPreviewTimer.Stop();
+                _dragPreviewTimer.Tick -= DragPreviewTimer_Tick;
+                _dragPreviewTimer.Dispose();
+                _dragPreviewTimer = null;
+            }
+
+            if (_dragPreviewForm != null)
+            {
+                if (_dragPreviewForm.BackgroundImage != null)
+                {
+                    _dragPreviewForm.BackgroundImage.Dispose();
+                    _dragPreviewForm.BackgroundImage = null;
+                }
+                _dragPreviewForm.Close();
+                _dragPreviewForm.Dispose();
+                _dragPreviewForm = null;
+            }
+        }
+
+        private void QuickView_DragEnter(object sender, DragEventArgs e)
+        {
+            if (MainV2.DisplayConfiguration.lockQuickView)
+                return;
+
+            if (e.Data.GetDataPresent(typeof(QuickView)))
+            {
+                e.Effect = DragDropEffects.Move;
+            }
+            else
+            {
+                e.Effect = DragDropEffects.None;
+            }
+        }
+
+        private void QuickView_DragDrop(object sender, DragEventArgs e)
+        {
+            if (MainV2.DisplayConfiguration.lockQuickView)
+                return;
+
+            var targetQV = sender as QuickView;
+            var sourceQV = e.Data.GetData(typeof(QuickView)) as QuickView;
+
+            if (targetQV == null || sourceQV == null || targetQV == sourceQV)
+                return;
+
+            SwapQuickViews(sourceQV, targetQV);
+        }
+
+        private void SwapQuickViews(QuickView source, QuickView target)
+        {
+            // Get positions in the table layout
+            var sourcePos = tableLayoutPanelQuick.GetPositionFromControl(source);
+            var targetPos = tableLayoutPanelQuick.GetPositionFromControl(target);
+
+            // Swap positions in the table
+            tableLayoutPanelQuick.SuspendLayout();
+            tableLayoutPanelQuick.SetCellPosition(source, targetPos);
+            tableLayoutPanelQuick.SetCellPosition(target, sourcePos);
+            tableLayoutPanelQuick.ResumeLayout(true);
+
+            // Save the new arrangement
+            SaveQuickViewArrangement();
+        }
+
+        private void MoveQuickView(QuickView qv, int colDelta, int rowDelta)
+        {
+            if (MainV2.DisplayConfiguration.lockQuickView)
+                return;
+
+            var currentPos = tableLayoutPanelQuick.GetPositionFromControl(qv);
+            int newCol = currentPos.Column + colDelta;
+            int newRow = currentPos.Row + rowDelta;
+
+            // Bounds check
+            if (newCol < 0 || newCol >= tableLayoutPanelQuick.ColumnCount ||
+                newRow < 0 || newRow >= tableLayoutPanelQuick.RowCount)
+                return;
+
+            // Find the control at the target position
+            var targetControl = tableLayoutPanelQuick.GetControlFromPosition(newCol, newRow);
+            if (targetControl is QuickView targetQV)
+            {
+                SwapQuickViews(qv, targetQV);
+            }
+        }
+
+        private void SaveQuickViewArrangement()
+        {
+            // Save layout dimensions
+            Settings.Instance["dashboardRows"] = tableLayoutPanelQuick.RowCount.ToString();
+            Settings.Instance["dashboardCols"] = tableLayoutPanelQuick.ColumnCount.ToString();
+
+            // Clear old dashboard item settings
+            for (int i = 0; i < 30; i++)
+            {
+                Settings.Instance.Remove("dashboardItem" + i);
+            }
+
+            // Save each QuickView as a single setting with all properties
+            // Format: row|col|source|label|color|format|scale|offset|isGauge|gaugeMin|gaugeMax|isColorCoded|redValue|yellowValue|greenValue
+            int itemIndex = 0;
+            foreach (Control ctrl in tableLayoutPanelQuick.Controls)
+            {
+                if (ctrl is QuickView qv)
+                {
+                    var pos = tableLayoutPanelQuick.GetPositionFromControl(qv);
+
+                    // Build the item string with all properties
+                    var parts = new List<string>
+                    {
+                        pos.Row.ToString(),
+                        pos.Column.ToString(),
+                        qv.Tag?.ToString() ?? "",
+                        qv.desc ?? "",
+                        ColorTranslator.ToHtml(qv.numberColor),
+                        qv.numberformat ?? "0.00",
+                        qv.scale.ToString(),
+                        qv.offset.ToString(),
+                        qv.isGauge ? "1" : "0",
+                        qv.gaugeMin.ToString(),
+                        qv.gaugeMax.ToString(),
+                        qv.isColorCoded ? "1" : "0",
+                        qv.colorRedValue.ToString(),
+                        qv.colorYellowValue.ToString(),
+                        qv.colorGreenValue.ToString()
+                    };
+
+                    // Use pipe as delimiter since it's unlikely to appear in values
+                    Settings.Instance["dashboardItem" + itemIndex] = string.Join("|", parts);
+
+                    // Update control name based on position
+                    int posIndex = pos.Row * tableLayoutPanelQuick.ColumnCount + pos.Column + 1;
+                    qv.Name = "quickView" + posIndex;
+
+                    itemIndex++;
+                }
+            }
+        }
+
+        private void moveLeftToolStripMenuItem_Click(object sender, EventArgs e)
+        {
+            if (sender is ToolStripMenuItem menuItem && menuItem.Owner is ContextMenuStrip menu)
+            {
+                if (menu.SourceControl is QuickView qv)
+                {
+                    MoveQuickView(qv, -1, 0);
+                }
+            }
+        }
+
+        private void moveRightToolStripMenuItem_Click(object sender, EventArgs e)
+        {
+            if (sender is ToolStripMenuItem menuItem && menuItem.Owner is ContextMenuStrip menu)
+            {
+                if (menu.SourceControl is QuickView qv)
+                {
+                    MoveQuickView(qv, 1, 0);
+                }
+            }
+        }
+
+        private void moveUpToolStripMenuItem_Click(object sender, EventArgs e)
+        {
+            if (sender is ToolStripMenuItem menuItem && menuItem.Owner is ContextMenuStrip menu)
+            {
+                if (menu.SourceControl is QuickView qv)
+                {
+                    MoveQuickView(qv, 0, -1);
+                }
+            }
+        }
+
+        private void moveDownToolStripMenuItem_Click(object sender, EventArgs e)
+        {
+            if (sender is ToolStripMenuItem menuItem && menuItem.Owner is ContextMenuStrip menu)
+            {
+                if (menu.SourceControl is QuickView qv)
+                {
+                    MoveQuickView(qv, 0, 1);
+                }
+            }
+        }
+
+        private void contextMenuStripQuickView_Opening(object sender, System.ComponentModel.CancelEventArgs e)
+        {
+            if (sender is ContextMenuStrip menu && menu.SourceControl is QuickView qv)
+            {
+                var pos = tableLayoutPanelQuick.GetPositionFromControl(qv);
+
+                // Enable/disable move options based on position
+                moveLeftToolStripMenuItem.Enabled = pos.Column > 0;
+                moveRightToolStripMenuItem.Enabled = pos.Column < tableLayoutPanelQuick.ColumnCount - 1;
+                moveUpToolStripMenuItem.Enabled = pos.Row > 0;
+                moveDownToolStripMenuItem.Enabled = pos.Row < tableLayoutPanelQuick.RowCount - 1;
+            }
+        }
+
+        private void editQuickViewToolStripMenuItem_Click(object sender, EventArgs e)
+        {
+            if (sender is ToolStripMenuItem menuItem && menuItem.Owner is ContextMenuStrip menu)
+            {
+                if (menu.SourceControl is QuickView qv)
+                {
+                    if (MainV2.DisplayConfiguration.lockQuickView)
+                        return;
+
+                    new QuickViewOptions(qv).ShowDialog();
+                    Activate(); // Update new settings
+                }
+            }
+        }
+
+        private void resetQuickViewToolStripMenuItem_Click(object sender, EventArgs e)
+        {
+            if (sender is ToolStripMenuItem menuItem && menuItem.Owner is ContextMenuStrip menu)
+            {
+                if (menu.SourceControl is QuickView qv)
+                {
+                    if (MainV2.DisplayConfiguration.lockQuickView)
+                        return;
+
+                    var pos = tableLayoutPanelQuick.GetPositionFromControl(qv);
+                    ResetQuickViewToDefault(qv, pos.Row, pos.Column);
+                }
+            }
+        }
+
+        private void resetAllQuickViewToolStripMenuItem_Click(object sender, EventArgs e)
+        {
+            if (MainV2.DisplayConfiguration.lockQuickView)
+                return;
+
+            // Load defaults from CSV and apply to all QuickViews
+            var defaults = LoadQuickViewDefaultsFromCSV();
+            if (defaults == null)
+                return;
+
+            tableLayoutPanelQuick.SuspendLayout();
 
             try
             {
-                if (aviwriter != null)
-                    aviwriter.avi_close();
+                // Reset rows and columns to defaults
+                int defaultRows = defaults.GetLength(0);
+                int defaultCols = defaults.GetLength(1);
+
+                // Rebuild the grid with default dimensions
+                setQuickViewRowsCols(defaultCols.ToString(), defaultRows.ToString());
+
+                // Apply defaults to each QuickView
+                foreach (Control ctrl in tableLayoutPanelQuick.Controls)
+                {
+                    if (ctrl is QuickView qv)
+                    {
+                        var pos = tableLayoutPanelQuick.GetPositionFromControl(qv);
+                        if (pos.Row < defaultRows && pos.Column < defaultCols)
+                        {
+                            var cellDefault = defaults[pos.Row, pos.Column];
+                            if (cellDefault != null)
+                            {
+                                ApplyQuickViewDefault(qv, cellDefault);
+                            }
+                        }
+                    }
+                }
+
+                // Save in new dashboard format
+                SaveQuickViewArrangement();
+            }
+            finally
+            {
+                tableLayoutPanelQuick.ResumeLayout(true);
+            }
+        }
+
+        private void ResetQuickViewToDefault(QuickView qv, int row, int col)
+        {
+            var parentTable = qv.Parent as TableLayoutPanel;
+            parentTable?.SuspendLayout();
+            qv.SuspendLayout();
+
+            try
+            {
+                var defaults = LoadQuickViewDefaultsFromCSV();
+                if (defaults == null || row >= defaults.GetLength(0) || col >= defaults.GetLength(1))
+                {
+                    // Fallback to battery_voltage if no default exists
+                    qv.Tag = "battery_voltage";
+                    qv.desc = MainV2.comPort.MAV.cs.GetNameandUnit("battery_voltage");
+                    qv.numberformat = "0.00";
+                    qv.numberColor = Color.White;
+                    qv.scale = 1;
+                    qv.offset = 0;
+                    qv.isGauge = false;
+                    BindQuickView(qv);
+                    SaveQuickViewArrangement();
+                    return;
+                }
+
+                var cellDefault = defaults[row, col];
+                if (cellDefault != null)
+                {
+                    ApplyQuickViewDefault(qv, cellDefault);
+                    SaveQuickViewArrangement();
+                }
+            }
+            finally
+            {
+                qv.ResumeLayout(true);
+                parentTable?.ResumeLayout(true);
+            }
+        }
+
+        private Random _quickViewRandomColor = new Random();
+
+        private void ApplyQuickViewDefault(QuickView qv, QuickViewDefault def)
+        {
+            qv.Tag = def.Field;
+            qv.desc = !string.IsNullOrWhiteSpace(def.Label) ? def.Label : MainV2.comPort.MAV.cs.GetNameandUnit(def.Field);
+            qv.numberformat = !string.IsNullOrWhiteSpace(def.Format) ? def.Format : "0.00";
+            if (def.Color != null)
+            {
+                qv.numberColor = def.Color.Value;
+            }
+            qv.scale = def.Scale;
+            qv.offset = 0;
+            qv.isGauge = false;
+
+            BindQuickView(qv);
+        }
+
+        private class QuickViewDefault
+        {
+            public string Field { get; set; }
+            public Color? Color { get; set; }
+            public string Label { get; set; }
+            public double Scale { get; set; } = 1;
+            public string Format { get; set; } = "0.00";
+        }
+
+        private QuickViewDefault[,] LoadQuickViewDefaultsFromCSV()
+        {
+            try
+            {
+                var assembly = System.Reflection.Assembly.GetExecutingAssembly();
+                using (var stream = assembly.GetManifestResourceStream("MissionPlanner.Resources.DefaultQuickViewSettings.csv"))
+                {
+                    if (stream == null)
+                    {
+                        log.Warn("DefaultQuickViewSettings.csv not found in embedded resources");
+                        return null;
+                    }
+
+                    using (var reader = new System.IO.StreamReader(stream))
+                    {
+                        var csvData = new List<string[]>();
+                        int maxCols = 0;
+
+                        while (!reader.EndOfStream)
+                        {
+                            var line = reader.ReadLine();
+                            if (string.IsNullOrWhiteSpace(line) || line.TrimStart().StartsWith("#"))
+                                continue;
+
+                            var cells = line.Split(',');
+                            maxCols = Math.Max(maxCols, cells.Length);
+                            csvData.Add(cells);
+                        }
+
+                        var defaults = new QuickViewDefault[csvData.Count, maxCols];
+                        for (int row = 0; row < csvData.Count; row++)
+                        {
+                            var cells = csvData[row];
+                            for (int col = 0; col < cells.Length; col++)
+                            {
+                                var cell = cells[col].Trim();
+                                if (string.IsNullOrEmpty(cell))
+                                    continue;
+
+                                var parts = cell.Split('|');
+                                var def = new QuickViewDefault
+                                {
+                                    Field = parts[0].Trim()
+                                };
+
+                                if (parts.Length > 1 && !string.IsNullOrWhiteSpace(parts[1]))
+                                {
+                                    try
+                                    {
+                                        def.Color = ColorTranslator.FromHtml(parts[1].Trim());
+                                    }
+                                    catch { }
+                                }
+
+                                if (parts.Length > 2 && !string.IsNullOrWhiteSpace(parts[2]))
+                                    def.Label = parts[2].Trim();
+
+                                if (parts.Length > 3 && double.TryParse(parts[3].Trim(), out double scale))
+                                    def.Scale = scale;
+
+                                if (parts.Length > 4 && !string.IsNullOrWhiteSpace(parts[4]))
+                                    def.Format = parts[4].Trim();
+
+                                defaults[row, col] = def;
+                            }
+                        }
+
+                        return defaults;
+                    }
+                }
             }
             catch (Exception ex)
             {
-                CustomMessageBox.Show(Strings.ERROR + " " + ex, Strings.ERROR);
+                log.Error("Error loading QuickView defaults from CSV", ex);
+                return null;
             }
-
-            aviwriter = null;
         }
+
+        #endregion
 
         private void SwapHud1AndMap()
         {
             if (this.huddropout)
                 return;
 
-            MainH.Panel2.SuspendLayout();
+            bool movingMapToLeft = this.SubMainLeft.Panel1.Controls.Contains(hud1);
 
-            if (this.SubMainLeft.Panel1.Controls.Contains(hud1))
+            MainH.Panel2.SuspendLayout();
+            SubMainLeft.Panel1.SuspendLayout();
+            tableMap.SuspendLayout();
+
+            if (movingMapToLeft)
             {
                 Settings.Instance["HudSwap"] = "true";
+                // Move HUD to the larger panel (MainH.Panel2)
+                hud1.Dock = DockStyle.None;
+                hud1.Anchor = AnchorStyles.None;
                 MainH.Panel2.Controls.Add(hud1);
                 SubMainLeft.Panel1.Controls.Add(tableMap);
+                tableMap.Dock = DockStyle.Fill;
+                // Center the HUD in the panel
+                CenterHudInPanel(MainH.Panel2);
+                MainH.Panel2.Resize += MainHPanel2_Resize;
             }
             else
             {
                 Settings.Instance["HudSwap"] = "false";
+                // Move HUD back to the smaller panel (SubMainLeft.Panel1)
+                MainH.Panel2.Resize -= MainHPanel2_Resize;
+                hud1.Dock = DockStyle.Fill;
                 MainH.Panel2.Controls.Add(tableMap);
+                tableMap.Dock = DockStyle.Fill;
                 SubMainLeft.Panel1.Controls.Add(hud1);
             }
 
-            MainH.Panel2.ResumeLayout();
+            tableMap.ResumeLayout(true);
+            SubMainLeft.Panel1.ResumeLayout(true);
+            MainH.Panel2.ResumeLayout(true);
+
+            // When map moves to left, set SubMainLeft split ratio based on bottom panel visibility
+            // 66% for map if tuning, params, or 3dmap is shown; 50% otherwise
+            if (movingMapToLeft && SubMainLeft.Height > 0)
+            {
+                bool bottomPanelShown = CB_tuning.Checked || CB_params.Checked || CB_3dmap.Checked;
+                double mapRatio = bottomPanelShown ? 0.66 : 0.5;
+
+                int minSize = (int)(SubMainLeft.Height * MinSplitRatio);
+                SubMainLeft.Panel1MinSize = minSize;
+                SubMainLeft.Panel2MinSize = minSize;
+                SubMainLeft.SplitterDistance = (int)(SubMainLeft.Height * mapRatio);
+            }
+            else if (!movingMapToLeft)
+            {
+                // HUD moving back to left - remove min size constraints
+                SubMainLeft.Panel1MinSize = 0;
+                SubMainLeft.Panel2MinSize = 0;
+            }
+        }
+
+        private void MainHPanel2_Resize(object sender, EventArgs e)
+        {
+            if (MainH.Panel2.Controls.Contains(hud1))
+            {
+                CenterHudInPanel(MainH.Panel2);
+            }
+        }
+
+        private void CenterHudInPanel(Panel panel)
+        {
+            // Calculate the HUD size maintaining aspect ratio
+            float aspectRatio = hud1.SixteenXNine ? 1.777f : 1.333f;
+            int hudWidth = panel.Width;
+            int hudHeight = (int)(hudWidth / aspectRatio);
+
+            // If calculated height exceeds panel height, calculate from height instead
+            if (hudHeight > panel.Height)
+            {
+                hudHeight = panel.Height;
+                hudWidth = (int)(hudHeight * aspectRatio);
+            }
+
+            hud1.Size = new System.Drawing.Size(hudWidth, hudHeight);
+            hud1.Location = new System.Drawing.Point(
+                (panel.Width - hudWidth) / 2,
+                (panel.Height - hudHeight) / 2
+            );
         }
 
         private void swapWithMapToolStripMenuItem_Click(object sender, EventArgs e)
@@ -5344,39 +6799,113 @@ namespace MissionPlanner.GCSViews
 
         void tabControl1_DrawItem(object sender, DrawItemEventArgs e)
         {
-            // Draw the background of the ListBox control for each item.
-            //e.DrawBackground();
-            // Define the default color of the brush as black.
-            Brush myBrush = Brushes.Black;
+            var tabControl = (TabControl)sender;
+            var tabPage = tabControl.TabPages[e.Index];
+            var tabBounds = e.Bounds;
 
-            LinearGradientBrush linear = new LinearGradientBrush(e.Bounds, Color.FromArgb(0x94, 0xc1, 0x1f),
-                Color.FromArgb(0xcd, 0xe2, 0x96), LinearGradientMode.Vertical);
+            // On first tab, fill the entire tab header area background
+            if (e.Index == 0)
+            {
+                Rectangle headerRect = new Rectangle(0, 0, tabControl.Width, tabControl.ItemSize.Height + 4);
+                using (var headerBrush = new SolidBrush(ThemeManager.BGColor))
+                {
+                    e.Graphics.FillRectangle(headerBrush, headerRect);
+                }
+            }
 
-            e.Graphics.FillRectangle(linear, e.Bounds);
+            // Use theme colors for background
+            Color bgColor = ThemeManager.ControlBGColor;
+            Color textColor = ThemeManager.TextColor;
 
-            // Draw the current item text based on the current Font
-            // and the custom brush settings.
-            e.Graphics.DrawString(((TabControl) sender).TabPages[e.Index].Text,
-                e.Font, myBrush, e.Bounds, StringFormat.GenericDefault);
-            // If the ListBox has focus, draw a focus rectangle around the selected item.
-            e.DrawFocusRectangle();
+            // Highlight selected tab slightly differently
+            if (e.Index == tabControl.SelectedIndex)
+            {
+                bgColor = ThemeManager.BGColor;
+            }
+
+            // Fill background
+            using (var bgBrush = new SolidBrush(bgColor))
+            {
+                e.Graphics.FillRectangle(bgBrush, tabBounds);
+            }
+
+            // Draw text centered
+            using (var textBrush = new SolidBrush(textColor))
+            {
+                var textFormat = new StringFormat
+                {
+                    Alignment = StringAlignment.Center,
+                    LineAlignment = StringAlignment.Center
+                };
+                e.Graphics.DrawString(tabPage.Text, e.Font, textBrush, tabBounds, textFormat);
+            }
         }
 
         private void tabControl1_SelectedIndexChanged(object sender, EventArgs e)
         {
             Messagetabtimer.Stop();
 
-            if (tabControlactions.SelectedTab == tabStatus)
+            if (_themedTabStrip.SelectedTab == tabStatus)
             {
-                tabControlactions.Visible = false;
-                tabStatus.Visible = false;
-                tabStatus_Resize(sender, e);
-                tabStatus.Visible = true;
-                tabControlactions.Visible = true;
+                _statusControl.Start();
+                _statusControl.ApplyTheme();
             }
-            else if (tabControlactions.SelectedTab == tabPagemessages)
+            else
+            {
+                _statusControl.Stop();
+            }
+
+            if (_themedTabStrip.SelectedTab == tabPagemessages)
             {
                 Messagetabtimer.Start();
+            }
+            else if (_themedTabStrip.SelectedTab == tabParams)
+            {
+                configRawParams1.InitialTreeCollapsed = true;
+                configRawParams1.Activate();
+            }
+            else if (_themedTabStrip.SelectedTab == tabTuning)
+            {
+                tabTuning.SuspendLayout();
+                try
+                {
+                    // Hide all tuning controls first
+                    configArduplane1.Visible = false;
+                    configArducopter1.Visible = false;
+                    configArdurover1.Visible = false;
+
+                    // Show and activate the appropriate tuning control based on firmware type
+                    var firmware = MainV2.comPort.MAV.cs.firmware;
+                    if (firmware == Firmwares.ArduPlane)
+                    {
+                        configArduplane1.Visible = true;
+                        configArduplane1.Activate();
+                    }
+                    else if (firmware == Firmwares.ArduCopter2)
+                    {
+                        configArducopter1.Visible = true;
+                        configArducopter1.Activate();
+                    }
+                    else if (firmware == Firmwares.ArduRover)
+                    {
+                        configArdurover1.Visible = true;
+                        configArdurover1.Activate();
+                    }
+                    else
+                    {
+                        // Default to copter for unknown firmware types
+                        configArducopter1.Visible = true;
+                        configArducopter1.Activate();
+                    }
+                }
+                finally
+                {
+                    tabTuning.ResumeLayout(true);
+                }
+            }
+            else if (_themedTabStrip.SelectedTab == tabInspector)
+            {
+                mavlinkInspectorControl1.Activate();
             }
             else
             {
@@ -5387,7 +6916,7 @@ namespace MissionPlanner.GCSViews
                 //  tabStatus.Controls.Remove(temp);
                 // }
 
-                if (tabControlactions.SelectedTab == tabQuick)
+                if (_themedTabStrip.SelectedTab == tabQuick)
                 {
                 }
             }
@@ -5458,7 +6987,9 @@ namespace MissionPlanner.GCSViews
 
         private void tabQuick_Resize(object sender, EventArgs e)
         {
-            tableLayoutPanelQuick.Width = tabQuick.Width;
+            // Constrain dashboard to tab size - prevent it from ever going wider
+            tableLayoutPanelQuick.MaximumSize = new Size(tabQuick.ClientSize.Width, tabQuick.ClientSize.Height);
+            tableLayoutPanelQuick.Size = tabQuick.ClientSize;
             tableLayoutPanelQuick.AutoScroll = false;
         }
 
@@ -5575,12 +7106,12 @@ namespace MissionPlanner.GCSViews
             {
                 if (gMapControl1.MaxZoom + 1 == (double) TRK_zoom.Value)
                 {
-                    gMapControl1.Zoom = TRK_zoom.Value - .1;
+                    gMapControl1.AnimateZoom(TRK_zoom.Value - .1);
                     Zoomlevel.Value = Convert.ToDecimal(TRK_zoom.Value - .1);
                 }
                 else
                 {
-                    gMapControl1.Zoom = TRK_zoom.Value;
+                    gMapControl1.AnimateZoom(TRK_zoom.Value);
                     Zoomlevel.Value = Convert.ToDecimal(TRK_zoom.Value);
                 }
 
@@ -5640,6 +7171,9 @@ namespace MissionPlanner.GCSViews
             {
                 if (this.Visible && !this.IsDisposed)
                 {
+                    // Update QuickView connection state
+                    UpdateQuickViewConnectionState();
+
                     //Console.Write("bindingSource1 ");
                     MainV2.comPort.MAV.cs.UpdateCurrentSettings(bindingSource1.UpdateDataSource(MainV2.comPort.MAV.cs));
                     //Console.Write("bindingSourceHud ");
@@ -5647,31 +7181,24 @@ namespace MissionPlanner.GCSViews
                         bindingSourceHud.UpdateDataSource(MainV2.comPort.MAV.cs));
                     //Console.WriteLine("DONE ");
 
-                    if (tabControlactions.SelectedTab == tabStatus)
+                    if (_themedTabStrip.SelectedTab == tabStatus)
                     {
-                        MainV2.comPort.MAV.cs.UpdateCurrentSettings(
-                            bindingSourceStatusTab.UpdateDataSource(MainV2.comPort.MAV.cs));
-                        this.tabStatus.Invalidate();
+                        // StatusControl handles its own updates via timer
                     }
-                    else if (tabControlactions.SelectedTab == tabQuick)
+                    else if (_themedTabStrip.SelectedTab == tabQuick)
                     {
                         MainV2.comPort.MAV.cs.UpdateCurrentSettings(
                             bindingSourceQuickTab.UpdateDataSource(MainV2.comPort.MAV.cs));
                     }
-                    else if (tabControlactions.SelectedTab == tabGauges)
+                    else if (_themedTabStrip.SelectedTab == tabGauges)
                     {
                         MainV2.comPort.MAV.cs.UpdateCurrentSettings(
                             bindingSourceGaugesTab.UpdateDataSource(MainV2.comPort.MAV.cs));
                     }
-                    else if (tabControlactions.SelectedTab == tabPagePreFlight)
+                    else if (_themedTabStrip.SelectedTab == tabPagePreFlight)
                     {
                         MainV2.comPort.MAV.cs.UpdateCurrentSettings(
                             bindingSourceGaugesTab.UpdateDataSource(MainV2.comPort.MAV.cs));
-                    }
-                    else if (tabControlactions.SelectedTab == tabPayload)
-                    {
-                        MainV2.comPort.MAV.cs.UpdateCurrentSettings(
-                            bindingSourcePayloadTab.UpdateDataSource(MainV2.comPort.MAV.cs));
                     }
                 }
                 else
@@ -5680,8 +7207,9 @@ namespace MissionPlanner.GCSViews
                     MainV2.comPort.MAV.cs.UpdateCurrentSettings(
                         bindingSourceHud.UpdateDataSource(MainV2.comPort.MAV.cs));
                 }
-                //if the tab detached wi have to update it
-                if (tabQuickDetached) MainV2.comPort.MAV.cs.UpdateCurrentSettings(bindingSourceQuickTab.UpdateDataSource(MainV2.comPort.MAV.cs));
+                //if the tab is undocked we have to update it
+                if (_undockedQuickForm != null && !_undockedQuickForm.IsDisposed)
+                    MainV2.comPort.MAV.cs.UpdateCurrentSettings(bindingSourceQuickTab.UpdateDataSource(MainV2.comPort.MAV.cs));
 
                 lastscreenupdate = DateTime.UtcNow;
             }
@@ -5700,7 +7228,7 @@ namespace MissionPlanner.GCSViews
             {
                 polygons.Routes.Clear();
                 polygons.Markers.Clear();
-                routes.Markers.Clear();
+                FlightPlanner.ClearMarkersExceptGuided(routes);
             });
         }
 
@@ -5803,7 +7331,42 @@ namespace MissionPlanner.GCSViews
                     else
                         poly.IsVisible = false;
                 }
+
+                if (_noFlyOverlay != null)
+                {
+                    // a view's size of margin on each side covers zooming out within a level and panning between passes
+                    var near = gMapControl1.ViewArea;
+                    near.Inflate(near.HeightLat, near.WidthLng);
+                    // a pixel of the view, so shapes too small to see are left out
+                    double pixelLng = gMapControl1.ViewArea.WidthLng / Math.Max(1, gMapControl1.Width);
+                    double pixelLat = gMapControl1.ViewArea.HeightLat / Math.Max(1, gMapControl1.Height);
+
+                    foreach (var poly in _noFlyOverlay.Polygons.ToArray())
+                        poly.IsVisible = NoFlyShapeShown(poly, near, pixelLng, pixelLat);
+                    foreach (var route in _noFlyOverlay.Routes.ToArray())
+                        route.IsVisible = NoFlyShapeShown(route, near, pixelLng, pixelLat);
+                }
             }
+        }
+
+        // The no-fly zones load as one overlay of shapes from around the world, and the map re-projects every visible
+        // shape on each zoom change (hundreds of thousands of points), so only the shapes near the view are shown.
+        private GMapOverlay _noFlyOverlay;
+        private readonly Dictionary<MapRoute, RectLatLng> _noFlyBounds = new Dictionary<MapRoute, RectLatLng>();
+
+        private bool NoFlyShapeShown(MapRoute shape, RectLatLng near, double pixelLng, double pixelLat)
+        {
+            if (!_noFlyBounds.TryGetValue(shape, out var bounds))
+            {
+                if (shape.Points.Count == 0)
+                    return false;
+
+                bounds = RectLatLng.FromLTRB(shape.Points.Min(a => a.Lng), shape.Points.Max(a => a.Lat),
+                    shape.Points.Max(a => a.Lng), shape.Points.Min(a => a.Lat));
+                _noFlyBounds[shape] = bounds;
+            }
+
+            return bounds.IntersectsWith(near) && (bounds.WidthLng >= pixelLng || bounds.HeightLat >= pixelLat);
         }
 
         private void updatePlayPauseButton(bool playing)
@@ -5848,234 +7411,37 @@ namespace MissionPlanner.GCSViews
             BeginInvoke((Action) delegate { gMapControl1.UpdateRouteLocalPosition(route); });
         }
 
+        private bool IsTuningItemChecked(string fieldName)
+        {
+            return (list1item != null && list1item.Name == fieldName) ||
+                   (list2item != null && list2item.Name == fieldName) ||
+                   (list3item != null && list3item.Name == fieldName) ||
+                   (list4item != null && list4item.Name == fieldName) ||
+                   (list5item != null && list5item.Name == fieldName) ||
+                   (list6item != null && list6item.Name == fieldName) ||
+                   (list7item != null && list7item.Name == fieldName) ||
+                   (list8item != null && list8item.Name == fieldName) ||
+                   (list9item != null && list9item.Name == fieldName) ||
+                   (list10item != null && list10item.Name == fieldName) ||
+                   (list11item != null && list11item.Name == fieldName) ||
+                   (list12item != null && list12item.Name == fieldName) ||
+                   (list13item != null && list13item.Name == fieldName) ||
+                   (list14item != null && list14item.Name == fieldName) ||
+                   (list15item != null && list15item.Name == fieldName) ||
+                   (list16item != null && list16item.Name == fieldName) ||
+                   (list17item != null && list17item.Name == fieldName) ||
+                   (list18item != null && list18item.Name == fieldName) ||
+                   (list19item != null && list19item.Name == fieldName) ||
+                   (list20item != null && list20item.Name == fieldName);
+        }
+
         private void zg1_DoubleClick(object sender, EventArgs e)
         {
-
-            var selectform = new Form
-            {
-                Name = "select",
-                Width = 50,
-                Height = 50,
-                Text = "Display This",
-                AutoSize = true,
-                StartPosition = FormStartPosition.CenterParent,
-                MaximizeBox = false,
-                MinimizeBox = false,
-                AutoScroll = true
-            };
-
-            ThemeManager.ApplyThemeTo(selectform);
-
-            object thisBoxed = MainV2.comPort.MAV.cs;
-            Type test = thisBoxed.GetType();
-
-            int max_length = 0;
-            List<(string name, string desc)> fields = new List<(string, string)>();
-
-            foreach (var field in test.GetProperties())
-            {
-                // field.Name has the field's name.
-                object fieldValue = field.GetValue(thisBoxed, null); // Get value
-                if (fieldValue == null)
-                    continue;
-
-                if (!fieldValue.IsNumber())
-                    continue;
-
-                if (field.Name.Contains("customfield"))
-                {
-                    if (CurrentState.custom_field_names.ContainsKey(field.Name))
-                    {
-                        string name = CurrentState.custom_field_names[field.Name];
-                        max_length = Math.Max(max_length, TextRenderer.MeasureText(name, selectform.Font).Width);
-                        fields.Add((field.Name, name));
-                    }
-                }
-                else
-                {
-                    max_length = Math.Max(max_length, TextRenderer.MeasureText(field.Name, selectform.Font).Width);
-                    fields.Add((field.Name, field.Name));
-                }
-            }
-
-            max_length += 25;
-            fields.Sort((a, b) => {
-                var ans = CurrentState.GetGroupText(a.name).CompareTo(CurrentState.GetGroupText(b.name));
-                if (ans == 0) return a.Item2.CompareTo(b.Item2);
-                return ans;
-            });
-
-            int col_count = (int) (Screen.FromControl(this).Bounds.Width * 0.8f) / max_length;
-            int row_count = fields.Count / col_count + ((fields.Count % col_count == 0) ? 0 : 1);
-            int row_height = 20;
-
-            selectform.SuspendLayout();
-
-            (string name, string desc) last = ("", "");
-
-            int i = 1;
-            foreach (var field in fields)
-            {
-                CheckBox chk_box = new CheckBox();
-
-                ThemeManager.ApplyThemeTo(chk_box);
-
-                if (list1item != null && list1item.Name == field.name)
-                {
-                    chk_box.Checked = true;
-                    chk_box.BackColor = Color.Green;
-                }
-
-                if (list2item != null && list2item.Name == field.name)
-                {
-                    chk_box.Checked = true;
-                    chk_box.BackColor = Color.Green;
-                }
-
-                if (list3item != null && list3item.Name == field.name)
-                {
-                    chk_box.Checked = true;
-                    chk_box.BackColor = Color.Green;
-                }
-
-                if (list4item != null && list4item.Name == field.name)
-                {
-                    chk_box.Checked = true;
-                    chk_box.BackColor = Color.Green;
-                }
-
-                if (list5item != null && list5item.Name == field.name)
-                {
-                    chk_box.Checked = true;
-                    chk_box.BackColor = Color.Green;
-                }
-
-                if (list6item != null && list6item.Name == field.name)
-                {
-                    chk_box.Checked = true;
-                    chk_box.BackColor = Color.Green;
-                }
-
-                if (list7item != null && list7item.Name == field.name)
-                {
-                    chk_box.Checked = true;
-                    chk_box.BackColor = Color.Green;
-                }
-
-                if (list8item != null && list8item.Name == field.name)
-                {
-                    chk_box.Checked = true;
-                    chk_box.BackColor = Color.Green;
-                }
-
-                if (list9item != null && list9item.Name == field.name)
-                {
-                    chk_box.Checked = true;
-                    chk_box.BackColor = Color.Green;
-                }
-
-                if (list10item != null && list10item.Name == field.name)
-                {
-                    chk_box.Checked = true;
-                    chk_box.BackColor = Color.Green;
-                }
-                if (list11item != null && list11item.Name == field.name)
-                {
-                    chk_box.Checked = true;
-                    chk_box.BackColor = Color.Green;
-                }
-
-                if (list12item != null && list12item.Name == field.name)
-                {
-                    chk_box.Checked = true;
-                    chk_box.BackColor = Color.Green;
-                }
-
-                if (list13item != null && list13item.Name == field.name)
-                {
-                    chk_box.Checked = true;
-                    chk_box.BackColor = Color.Green;
-                }
-
-                if (list14item != null && list14item.Name == field.name)
-                {
-                    chk_box.Checked = true;
-                    chk_box.BackColor = Color.Green;
-                }
-
-                if (list15item != null && list15item.Name == field.name)
-                {
-                    chk_box.Checked = true;
-                    chk_box.BackColor = Color.Green;
-                }
-
-                if (list16item != null && list16item.Name == field.name)
-                {
-                    chk_box.Checked = true;
-                    chk_box.BackColor = Color.Green;
-                }
-
-                if (list17item != null && list17item.Name == field.name)
-                {
-                    chk_box.Checked = true;
-                    chk_box.BackColor = Color.Green;
-                }
-
-                if (list18item != null && list18item.Name == field.name)
-                {
-                    chk_box.Checked = true;
-                    chk_box.BackColor = Color.Green;
-                }
-
-                if (list19item != null && list19item.Name == field.name)
-                {
-                    chk_box.Checked = true;
-                    chk_box.BackColor = Color.Green;
-                }
-
-                if (list20item != null && list20item.Name == field.name)
-                {
-                    chk_box.Checked = true;
-                    chk_box.BackColor = Color.Green;
-                }
-
-                if (CurrentState.GetGroupText(field.name) != CurrentState.GetGroupText(last.name))
-                {
-                    selectform.Controls.Add(new System.Windows.Forms.Label()
-                    {
-                        Text = CurrentState.GetGroupText(field.name),
-                        Location = new Point(5 + (i / row_count) * (max_length + 5), 2 + (i % row_count) * row_height)
-                    });
-                    i++;
-                }
-
-                chk_box.Text = field.desc;
-                chk_box.Name = field.name;
-                chk_box.Tag = "custom";
-                chk_box.Location = new Point(5 + (i / row_count) * (max_length + 5), 2 + (i % row_count) * row_height);
-                chk_box.Size = new Size(120, 20);
-                chk_box.CheckedChanged += chk_box_tunningCheckedChanged;
-                chk_box.MouseDown += Chk_box_tunningMouseDown;
-                chk_box.AutoSize = true;
-
-                selectform.Controls.Add(chk_box);
-                i++;
-
-                last = field;
-            }
-
-            selectform.ResumeLayout();
-
-            selectform.Shown += (o, args) =>
-            {
-                selectform.Controls.ForEach(a =>
-                {
-                    if (a is CheckBox && ((CheckBox) a).Checked)
-                        ((CheckBox) a).BackColor = Color.Green;
-                });
-            };
-
-            selectform.Show();
+            var form = new Controls.DisplayThisForm(
+                isChecked: IsTuningItemChecked,
+                checkChangedHandler: chk_box_tunningCheckedChanged,
+                mouseDownHandler: Chk_box_tunningMouseDown);
+            form.Show();
         }
 
         private void Chk_box_tunningMouseDown(object sender, MouseEventArgs e)
@@ -6093,14 +7459,15 @@ namespace MissionPlanner.GCSViews
         {
             try
             {
+                // animate what the user types or steps in the box, not the levels written back to it
                 if (gMapControl1.MaxZoom + 1 == (double) Zoomlevel.Value)
                 {
-                    gMapControl1.Zoom = (double) Zoomlevel.Value - .1;
+                    gMapControl1.SetZoom((double) Zoomlevel.Value - .1, Zoomlevel.ContainsFocus);
                     TRK_zoom.Value = (float)Zoomlevel.Value - (float).1;
                 }
                 else
                 {
-                    gMapControl1.Zoom = (double) Zoomlevel.Value;
+                    gMapControl1.SetZoom((double) Zoomlevel.Value, Zoomlevel.ContainsFocus);
                     TRK_zoom.Value = (float)Zoomlevel.Value;
                 }
             }
@@ -6221,60 +7588,6 @@ namespace MissionPlanner.GCSViews
 
         }
 
-        /// <summary>
-        /// the CurrentState properties in the order the status tab lists them, the tab is redrawn at 10hz
-        /// </summary>
-        private static PropertyInfo[] statusTabProperties;
-
-        private void tabStatus_Paint(object sender, PaintEventArgs e)
-        {
-            if (statusTabProperties == null)
-                statusTabProperties = MainV2.comPort.MAV.cs.GetItemList(true)
-                    .Select(name => typeof(CurrentState).GetProperty(name)).ToArray();
-
-            using (var bmp = new Bitmap(tabStatus.DisplayRectangle.Width, tabStatus.DisplayRectangle.Height))
-            using (var g = Graphics.FromImage(bmp))
-            using (var br = new SolidBrush(tabStatus.ForeColor))
-            {
-                g.Clear(Color.Transparent);
-
-                int x = 10;
-                int y = 10;
-
-                var cs = bindingSourceStatusTab.Current as CurrentState;
-
-                foreach (var field in statusTabProperties)
-                {
-                    g.DrawString(field.Name, this.Font, br, new RectangleF(x, y, 120, 15));
-
-                    if (cs != null)
-                        g.DrawString(field.GetValue(cs)?.ToString(), this.Font,
-                            br, new RectangleF(x + 120, y, 50, 15));
-
-                    x += 0;
-                    y += 15;
-
-                    if (y > tabStatus.Height - 30)
-                    {
-                        x += 190;
-                        y = 10;
-                    }
-                }
-
-                if (tabStatus.AutoScrollMinSize.Width < x)
-                {
-                    typeof(Panel).InvokeMember("DoubleBuffered", BindingFlags.SetProperty
-                                                                 | BindingFlags.Instance | BindingFlags.NonPublic, null,
-                        tabStatus, new object[] { true });
-
-                    tabStatus.AutoScrollMinSize = new Size(x + 164, 0);
-                }
-                e.Graphics.TranslateTransform(tabStatus.AutoScrollPosition.X,
-                    tabStatus.AutoScrollPosition.Y);
-                e.Graphics.DrawImageUnscaled(bmp, 0, 0);
-            }
-        }
-
         private void gMapControl1_MouseUp(object sender, MouseEventArgs e)
         {
             var posstart = gMapControl1.FromLatLngToLocal(MouseDownStart);
@@ -6327,45 +7640,93 @@ namespace MissionPlanner.GCSViews
             hud1.displayCellVoltage = true;
             hud1.batterycellcount = iCellCount;
         }
-        private bool tabQuickDetached = false;
         private bool tuningwasrightclick;
+
+        private Form _undockedQuickForm = null;
 
         private void undockDockToolStripMenuItem_Click(object sender, EventArgs e)
         {
+            // If already undocked, just bring the existing window to front
+            if (_undockedQuickForm != null && !_undockedQuickForm.IsDisposed)
+            {
+                _undockedQuickForm.BringToFront();
+                return;
+            }
 
             Form dropout = new Form();
-            TabControl tab = new TabControl();
             dropout.FormBorderStyle = FormBorderStyle.Sizable;
             dropout.ShowInTaskbar = false;
+            dropout.TopMost = true;
             dropout.Size = new Size(300, 450);
-            tabQuickDetached = true;
-            tab.Appearance = TabAppearance.FlatButtons;
-            tab.ItemSize = new Size(0, 0);
-            tab.SizeMode = TabSizeMode.Fixed;
-            tab.Size = new Size(dropout.ClientSize.Width, dropout.ClientSize.Height + 22);
-            tab.Location = new Point(0, -22);
+            dropout.Text = "Dashboard";
+            dropout.BackColor = ThemeManager.BGColor;
+            dropout.Icon = this.ParentForm?.Icon;
 
-            tab.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
+            // Create a TableLayoutPanel to hold copies of QuickViews
+            var tableLayout = new TableLayoutPanel();
+            tableLayout.Dock = DockStyle.Fill;
+            tableLayout.BackColor = ThemeManager.BGColor;
+            tableLayout.ColumnCount = tableLayoutPanelQuick.ColumnCount;
+            tableLayout.RowCount = tableLayoutPanelQuick.RowCount;
 
-            dropout.Text = "Flight DATA";
-            tabControlactions.Controls.Remove(tabQuick);
-            tab.Controls.Add(tabQuick);
-            tabQuick.BorderStyle = BorderStyle.Fixed3D;
+            // Copy column and row styles
+            tableLayout.ColumnStyles.Clear();
+            foreach (ColumnStyle cs in tableLayoutPanelQuick.ColumnStyles)
+                tableLayout.ColumnStyles.Add(new ColumnStyle(cs.SizeType, cs.Width));
+
+            tableLayout.RowStyles.Clear();
+            foreach (RowStyle rs in tableLayoutPanelQuick.RowStyles)
+                tableLayout.RowStyles.Add(new RowStyle(rs.SizeType, rs.Height));
+
+            // Create QuickView copies that share the same data binding
+            foreach (Control ctrl in tableLayoutPanelQuick.Controls)
+            {
+                if (ctrl is QuickView originalQV)
+                {
+                    var pos = tableLayoutPanelQuick.GetPositionFromControl(originalQV);
+
+                    var copyQV = new QuickView();
+                    copyQV.Name = originalQV.Name + "_copy";
+                    copyQV.desc = originalQV.desc;
+                    copyQV.numberformat = originalQV.numberformat;
+                    copyQV.numberColor = originalQV.numberColor;
+                    copyQV.numberColorBackup = originalQV.numberColorBackup;
+                    copyQV.scale = originalQV.scale;
+                    copyQV.offset = originalQV.offset;
+                    copyQV.isGauge = originalQV.isGauge;
+                    copyQV.gaugeMin = originalQV.gaugeMin;
+                    copyQV.gaugeMax = originalQV.gaugeMax;
+                    copyQV.IsConnected = MainV2.comPort.BaseStream?.IsOpen == true;
+                    copyQV.Dock = DockStyle.Fill;
+                    copyQV.Tag = originalQV.Tag;
+
+                    // Bind to the same data source
+                    if (originalQV.Tag != null)
+                    {
+                        try
+                        {
+                            var b = new Binding("number", bindingSourceQuickTab, (string)originalQV.Tag, true);
+                            copyQV.DataBindings.Add(b);
+                        }
+                        catch { }
+                    }
+
+                    tableLayout.Controls.Add(copyQV, pos.Column, pos.Row);
+                }
+            }
+
+            dropout.Controls.Add(tableLayout);
             dropout.FormClosed += dropoutQuick_FormClosed;
-            dropout.Controls.Add(tab);
             dropout.RestoreStartupLocation();
             dropout.Show();
-            tabQuickDetached = true;
-            (sender as ToolStripMenuItem).Visible = false;
+
+            _undockedQuickForm = dropout;
         }
 
         void dropoutQuick_FormClosed(object sender, FormClosedEventArgs e)
         {
             (sender as Form).SaveStartupLocation();
-            tabControlactions.Controls.Add(tabQuick);
-            tabControlactions.SelectedTab = tabQuick;
-            tabQuickDetached = false;
-            contextMenuStripQuickView.Items["undockToolStripMenuItem"].Visible = true;
+            _undockedQuickForm = null;
         }
 
         private void IDENT_btn_Click(object sender, EventArgs e)
@@ -6670,26 +8031,6 @@ namespace MissionPlanner.GCSViews
             MainV2.comPort.MAV.cs.xpdr_status_pending = false;
         }
 
-        private void showIconsToolStripMenuItem_Click(object sender, EventArgs e)
-        {
-            myhud.displayicons = !myhud.displayicons;
-            Settings.Instance["HUD_showicons"] = myhud.displayicons.ToString();
-            if (myhud.displayicons)
-            {
-                showIconsToolStripMenuItem.Text = "Show text";
-            }
-            else
-            {
-                showIconsToolStripMenuItem.Text = "Show icons";
-            }
-        }
-
-        private void multiLineToolStripMenuItem_Click(object sender, EventArgs e)
-        {
-            tabControlactions.Multiline = !tabControlactions.Multiline;
-            Settings.Instance["tabControlactions_Multiline"] = tabControlactions.Multiline.ToString();
-        }
-
         private void jumpToTagToolStripMenuItem_Click(object sender, EventArgs e)
         {
             string tag_str = "";
@@ -6779,30 +8120,30 @@ namespace MissionPlanner.GCSViews
         // Resize the mini video or mini map when the container is resized
         private void splitContainer1_Panel2_Resize(object sender, EventArgs e)
         {
-            bool miniVideo = splitContainer1.Panel2.Contains(_gimbalVideoControl)
+            bool miniVideo = MapContentPanel.Contains(_gimbalVideoControl)
                 && _gimbalVideoControl?.Dock == DockStyle.None
                 && _gimbalVideoControl.Visible;
             bool miniMap = gMapControl1.Dock == DockStyle.None && gMapControl1.Visible;
             if (miniVideo)
             {
-                var width = (int)(splitContainer1.Panel2.Width * 0.3);
-                var height = (int)(splitContainer1.Panel2.Height * 0.3);
+                var width = (int)(MapContentPanel.Width * 0.3);
+                var height = (int)(MapContentPanel.Height * 0.3);
                 var aspectRatio = _gimbalVideoControl.VideoBox.Image.Width / (double)_gimbalVideoControl.VideoBox.Image.Height;
                 (width, height) = (
                     Math.Min(width, (int)(height * aspectRatio)),
                     Math.Min(height, (int)(width / aspectRatio))
                 );
-                var x = splitContainer1.Panel2.Width - width - TRK_zoom.Width;
-                var y = splitContainer1.Panel2.Height - height;
+                var x = MapContentPanel.Width - width - TRK_zoom.Width;
+                var y = MapContentPanel.Height - height;
                 _gimbalVideoControl.Location = new Point(x, y);
                 _gimbalVideoControl.Size = new Size(width, height);
             }
             else if (miniMap)
             {
-                var width = (int)(splitContainer1.Panel2.Width * 0.3);
-                var height = (int)(splitContainer1.Panel2.Height * 0.3);
-                var x = splitContainer1.Panel2.Width - width;
-                var y = splitContainer1.Panel2.Height - height;
+                var width = (int)(MapContentPanel.Width * 0.3);
+                var height = (int)(MapContentPanel.Height * 0.3);
+                var x = MapContentPanel.Width - width;
+                var y = MapContentPanel.Height - height;
                 gMapControl1.Location = new Point(x, y);
                 gMapControl1.Size = new Size(width, height);
             }
@@ -6816,7 +8157,7 @@ namespace MissionPlanner.GCSViews
             var containingForm = gimbalVideoControl.Parent as Form;
 
             // Fill the panel with the gimbal video control
-            splitContainer1.Panel2.Controls.Add(gimbalVideoControl);
+            MapContentPanel.Controls.Add(gimbalVideoControl);
             gimbalVideoControl.Dock = DockStyle.Fill;
             gimbalVideoControl.BringToFront(); // Place on top of all map overlay controls
             gimbalVideoControl.Visible = true;
@@ -6848,7 +8189,7 @@ namespace MissionPlanner.GCSViews
             gMapControl1.SendToBack(); // Behind the map overlay controls
 
             // Add the gimbal video control to the mini video panel
-            splitContainer1.Panel2.Controls.Add(gimbalVideoControl);
+            MapContentPanel.Controls.Add(gimbalVideoControl);
             gimbalVideoControl.Dock = DockStyle.None;
             gimbalVideoControl.BringToFront();
             gimbalVideoControl.Visible = true;
@@ -6898,6 +8239,67 @@ namespace MissionPlanner.GCSViews
 
             // Pass `this` to keep the pop-out always on top
             form.Show(this);
+        }
+
+        private void BindQuickView(QuickView qv)
+        {
+            qv.DataBindings.Clear();
+
+            var fieldName = qv.Tag as string;
+            var property = typeof(CurrentState).GetProperty(fieldName ?? string.Empty);
+            if (property == null)
+            {
+                // Fallback to a safe field if the property doesn't exist
+                fieldName = "battery_voltage";
+                qv.Tag = fieldName;
+                qv.desc = MainV2.comPort.MAV.cs.GetNameandUnit(fieldName);
+            }
+
+            try
+            {
+                var b = new Binding("number", bindingSourceQuickTab, fieldName, true);
+                b.Format += new ConvertEventHandler(BindingTypeToNumber);
+                b.Parse += new ConvertEventHandler(NumberToBindingType);
+                qv.DataBindings.Add(b);
+            }
+            catch (Exception ex)
+            {
+                log.Debug(ex);
+            }
+        }
+
+        private void UpdateQuickViewConnectionState()
+        {
+            bool isConnected = MainV2.comPort.BaseStream?.IsOpen == true;
+
+            foreach (Control ctrl in tableLayoutPanelQuick.Controls)
+            {
+                if (ctrl is QuickView qv)
+                {
+                    qv.IsConnected = isConnected;
+                }
+            }
+
+            // Also update undocked QuickView form if it exists
+            if (_undockedQuickForm != null && !_undockedQuickForm.IsDisposed)
+            {
+                foreach (Control ctrl in _undockedQuickForm.Controls)
+                {
+                    UpdateQuickViewConnectionStateRecursive(ctrl, isConnected);
+                }
+            }
+        }
+
+        private void UpdateQuickViewConnectionStateRecursive(Control parent, bool isConnected)
+        {
+            if (parent is QuickView qv)
+            {
+                qv.IsConnected = isConnected;
+            }
+            foreach (Control ctrl in parent.Controls)
+            {
+                UpdateQuickViewConnectionStateRecursive(ctrl, isConnected);
+            }
         }
 
         public void RegisterCustomAction(string action, Action<string> handler, string after=null, string before=null)

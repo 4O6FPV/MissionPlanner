@@ -909,7 +909,8 @@ namespace MissionPlanner.Utilities
                             {
                                 lat = double.Parse(match.Groups[1].Value),
                                 lng = double.Parse(match.Groups[2].Value),
-                                alt = float.Parse(match.Groups[3].Value)
+                                alt = float.Parse(match.Groups[3].Value),
+                                frame = (byte)MAVLink.MAV_FRAME.GLOBAL_RELATIVE_ALT
                             };
                             try
                             {
@@ -958,7 +959,8 @@ namespace MissionPlanner.Utilities
                             {
                                 lat = double.Parse(match.Groups[1].Value),
                                 lng = double.Parse(match.Groups[2].Value),
-                                alt = float.Parse(match.Groups[3].Value)
+                                alt = float.Parse(match.Groups[3].Value),
+                                frame = (byte)MAVLink.MAV_FRAME.GLOBAL_RELATIVE_ALT
                             };
                             try
                             {
@@ -1291,6 +1293,20 @@ namespace MissionPlanner.Utilities
                             byte[] temp = asciiEncoding.GetBytes(header);
                             stream.Write(temp, 0, temp.Length);
                         }
+                        stream.Close();
+                    }
+                    else if (url.ToLower().Contains("/adsb"))
+                    {
+                        string header = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
+                        byte[] temp = asciiEncoding.GetBytes(header);
+                        stream.Write(temp, 0, temp.Length);
+
+                        var adsbdata = MainV2.instance.adsbPlanes.ToJSON();
+
+                        byte[] buffer = Encoding.ASCII.GetBytes(adsbdata);
+
+                        stream.Write(buffer, 0, buffer.Length);
+
                         stream.Close();
                     }
                     /////////////////////////////////////////////////////////////////

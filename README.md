@@ -1,140 +1,82 @@
-# MissionPlanner
+# Mission Planner - Titan Dynamics Edition
 
-![Dot Net](https://github.com/ardupilot/missionplanner/actions/workflows/main.yml/badge.svg) ![Android](https://github.com/ardupilot/missionplanner/actions/workflows/android.yml/badge.svg) ![OSX/IOS](https://github.com/ardupilot/missionplanner/actions/workflows/mac.yml/badge.svg)
+<p align="center">
+   <img width="300" height="300" alt="icon" src=".github/icon.png"/><br><br>
+   A customized fork of <a href="https://github.com/ArduPilot/MissionPlanner">Mission Planner</a> with enhanced UI/UX and ease-of-use improvements
+   <br><br>
+   <img width="2560" height="1540" alt="image" src="https://github.com/user-attachments/assets/48d6ee95-7541-4f7f-8d8f-737ff875b205" /><br><br>
+   <img width="1299" height="1056" alt="image" src="https://github.com/user-attachments/assets/ef922968-cc05-4402-bb51-fa37d8a365df" /><br><br>
+   <img width="1278" height="809" alt="image" src="https://github.com/user-attachments/assets/d82c06ba-66a9-4a49-998e-9ab056a240e0" /><br><br>
+   <img width="1718" height="1093" alt="image" src="https://github.com/user-attachments/assets/0afb4ca6-5123-49fb-bb2a-0c4430df698f" /><br><br>
+   <img width="2560" height="1540" alt="image" src="https://github.com/user-attachments/assets/cdd2846e-2a46-4963-8d83-7ad75d65931f" /><br><br>
+   <img width="2560" height="1540" alt="image" src="https://github.com/user-attachments/assets/6e3d361a-c47b-4b39-bf4b-3a560809b787" /><br>
+</p>
 
-Website : http://ardupilot.org/planner/
+---
 
-Forum : http://discuss.ardupilot.org/c/ground-control-software/mission-planner
+## Enhancements
 
-Download latest stable version : http://firmware.ardupilot.org/Tools/MissionPlanner/MissionPlanner-latest.msi
+This fork implements every feature we've always yearned for with considerable UI/UX upgrades, a reworked HUD, a real-time 3D map with vehicle rendering (and ADSB), an overhauled parameter editor and tab layout, a Betaflight-style motor setup, USB auto-connect, offline map packs for air-gapped planning, and dozens of large improvements throughout the app.
 
-Changelog : https://github.com/ArduPilot/MissionPlanner/blob/master/ChangeLog.txt
+**See [CHANGES.md](CHANGES.md) for the full list of features and fixes added in this fork.**
 
-License : https://github.com/ArduPilot/MissionPlanner/blob/master/COPYING.txt
+---
 
+## Installation
 
-## How to compile
+### Windows (Recommended)
 
-### On Windows (Recommended)
+Grab the latest installer from [Releases](https://github.com/Titan-Dynamics/TitanPlanner/releases/latest). The app will notify you on updates from then on.
 
-#### 1. Install software
+### Building from Source
 
-##### Main requirements
+Requires Visual Studio 2022.
 
-Currently, Mission Planner needs:
+```bash
+git clone https://github.com/Titan-Dynamics/TitanPlanner.git
+cd TitanPlanner
+git submodule update --init
+```
 
-Visual Studio 2022
+Open `MissionPlanner.sln` in Visual Studio 2022 and Build.
 
-##### IDE
+### Linux (Mono)
 
-### Visual Studio Community
-To compile Mission Planner, we recommend using Visual Studio. You can download Visual Studio Community from the [Visual Studio Download page](https://visualstudio.microsoft.com/downloads/ "Visual Studio Download page").
+```bash
+sudo apt install mono-complete mono-runtime libmono-system-windows-forms4.0-cil \
+    libmono-system-core4.0-cil libmono-winforms4.0-cil libmono-corlib4.0-cil \
+    libmono-system-management4.0-cil libmono-system-xml-linq4.0-cil
 
-Visual Studio is a comprehensive suite with built-in Git support, but it can be overwhelming due to its complexity. To streamline the installation process, you can customize your installation by selecting the relevant "Workloads" and "Individual components" based on your software development needs.
+mono MissionPlanner.exe
+```
 
-To simplify this selection process, we have provided a configuration file that specifies the components required for MissionPlanner development. Here's how you can use it:
+See [Linux/README.md](Linux/README.md) for the upstream build (`./Linux/build.sh`) and launch (`./Linux/run.sh`) scripts. The prebuilt Linux and macOS downloads that document links to are published by upstream only; this fork ships Windows releases.
 
-1. Go to "More" in the Visual Studio installer.
-2. Select "Import configuration."
-3. Use the following file: [vs2022.vsconfig](https://raw.githubusercontent.com/ArduPilot/MissionPlanner/master/vs2022.vsconfig "vs2022.vsconfig").
+---
 
-By following these steps, you'll have the necessary components installed and ready for Mission Planner development.
+## Platform Support
 
-###### VSCode
-Currently VSCode with C# plugin is able to parse the code but cannot build.
+| Platform | Status |
+|----------|--------|
+| Windows | ✅ Full Support |
+| Linux (Mono) | ⚠️ WIP |
+| macOS | ⚠️ WIP |
+| Android | ⚠️ WIP |
+| iOS | ⚠️ WIP |
 
-#### 2. Get the code
+---
 
-If you get Visual Studio Community, you should be able to use Git from the IDE. 
-Clone `https://github.com/ArduPilot/MissionPlanner.git` to get the full code.
+## Data Sources
 
-In case you didn't install an IDE, you will need to manually install Git. Please follow instruction in https://ardupilot.org/dev/docs/where-to-get-the-code.html#downloading-the-code-using-git
+- Live ADS-B traffic: [adsb.fi](https://adsb.fi) open data (personal, non-commercial use)
+- Motor frame diagrams: [ArduPilot documentation](https://ardupilot.org/copter/docs/connect-escs-and-motors.html) (CC BY-SA 3.0), shipped in `MotorFrames/`
 
-Open a git bash terminal in the MissionPlanner directory and type, "git submodule update --init" to download all submodules
+## Upstream
 
-#### 3. Build
+- Upstream repository: https://github.com/ArduPilot/MissionPlanner
+- ArduPilot website: http://ardupilot.org/planner/
+- Forum: http://discuss.ardupilot.org/c/ground-control-software/mission-planner
 
-To build the code:
-- Open MissionPlanner.sln with Visual Studio
-- From the Build menu, select "Build MissionPlanner"
+## License
 
-### On Linux
-
-See [Linux build and download instructions](Linux/README.md). Build with
-`./Linux/build.sh` and launch with `./Linux/run.sh`.
-
-## Launching Mission Planner on other system
-
-Mission Planner is available for Android via the Play Store. https://play.google.com/store/apps/details?id=com.michaeloborne.MissionPlanner
-Mission Planner can be used with Mono on Linux systems. Be aware that not all functions are available on Linux.
-Native MacOS and iOS support is experimental and not recommended for inexperienced users. https://github.com/ArduPilot/MissionPlanner/releases/tag/osxlatest 
-For MacOS users it is recommended to use Mission Planner for Windows via Boot Camp or Parallels (or equivalent).
-
-### On Linux
-
-Download the precompiled Linux archive and install the runtime packages listed in
-[Linux/README.md](Linux/README.md), then extract it and run `./run.sh`.
-No SDK or compiler is needed for the download.
-
-You can debug startup with `MONO_LOG_LEVEL=debug ./run.sh`.
-
-### External Services Used
-
-| Source | Use | How to disable | Custodian |
-|---|---|---|---|
-| https://firmware.oborne.me  | used as a global cdn for checking for MP update check - checked once per day at startup | edit missionplanner.exe.config | Michael Oborne |
-| https://firmware.ardupilot.org  | used for updates to stable, firmware metadata, firmware, user alerts, gstreamer, SRTM, SITL | updates to stable (edit missionplanner.exe.config) - all others Not possible | Ardupilot Team |
-| https://github.com/ | used for updates to beta | edit missionplanner.exe.config | Michael Oborne |
-| https://raw.githubusercontent.com | old param metadata, sitl config files | Not possible | Ardupilot Team |
-| https://api.github.com/ | ardupilot preload param files | Not possible | Ardupilot Team |
-| https://raw.oborne.me/  | used as glocal cdn for parameter metadata generator, no longer primary source | only used at user request to regenerate, edit missionplanner.exe.config | Michael Oborne |
-| https://maps.google.com  | used for elevation api - removed due to abuse | N/A | N/A |
-| https://discuss.cubepilot.org/ | use for SB2 reporting - only on affected boards when user enters details | only used at user request | CubePilot |
-| https://altitudeangel.com  | utm data - removed | N/A | N/A |
-| https://autotest.ardupilot.org  | dataflash log meta data, parameter metadata | Not Possible | Ardupilot Team |
-| Many | your choice of map provider google/bing/openstreetmap/etc | User selectable | User/Many |
-| https://www.cloudflare.com | geo location provider - for NFZ selection | Not Possible | Michael Oborne |
-| https://esua.cad.gov.hk | HK no fly zones - user enabled | User selectable | HK Gov |
-| https://ssl.google-analytics.com | Google Analytics Anonymous Stats - Screen Loads, Exceptions/Crashs, Events (Connect), Startup Timing, FW upload (FW Type and Board Type) | disable in Config > Planner > OptOut Anon Stats | Michael Oborne |
-| https://api.dronelogbook.com | logging - disabled | N/A | N/A |
-| https://ardupilot.org | help urls on many pages | User Initiated | ArduPilot Team |
-| https://www.youtube.com | help videos on many pages | User Initiated | ArduPilot Team |
-| https://files.rfdesign.com.au | RFD firmwares | User Initiated | RFDesign |
-| https://teck.airmarket.io | airmarket - disabled | N/A | N/A |
-
-### Offline Use - No Internet
-
-| Location | Use | Transferable between pcs |
-|---|---|---|
-| C:\ProgramData\Mission Planner\gmapcache | Map cache | yes |
-| C:\ProgramData\Mission Planner\srtm | Elevation data cache | yes |
-| C:\ProgramData\Mission Planner\\*.pdef.xml | Parameter cache | yes |
-| C:\ProgramData\Mission Planner\LogMessages*.xml | DF Log metadata cache | yes |
-
-on linux this is in /home/<user>/.local/share/Mission Planner/
-
-### Offline Data Supported
-#### Elevation
-* SRTM Cache
-* GeoTiff's in WGS84/EGM96
-* DTED
-
-#### Images
-* Map Cache
-* WMS
-* WMTS
-* GDAL
-
-### Paths used - Default
-
-| Location | Use |
-|---|---|
-| C:\ProgramData\Mission Planner | All cross user content |
-| C:\Users\USERNAME\Documents\Mission Planner | All per user content |
-
-on linux this is in /home/<user>/.local/share/Mission Planner/
-
-### CA Cert
-A CA cert is installed to the root store and used to sign the windows serial port drivers, and is installed as part of the MSI install.
-
-[![FlagCounter](https://s01.flagcounter.com/count2/A4bA/bg_FFFFFF/txt_000000/border_CCCCCC/columns_8/maxflags_40/viewers_0/labels_1/pageviews_0/flags_0/percent_0/)](https://info.flagcounter.com/A4bA)
+See [COPYING.txt](COPYING.txt).

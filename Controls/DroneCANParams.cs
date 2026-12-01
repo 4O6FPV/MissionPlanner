@@ -17,6 +17,7 @@ using DroneCAN;
 
 namespace MissionPlanner.Controls
 {
+    [KeyboardShortcutScope("Parameter pages", 3)]
     public partial class DroneCANParams : MyUserControl, IActivate, IDeactivate
     {
         // ?
@@ -151,13 +152,14 @@ namespace MissionPlanner.Controls
 
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
         {
-            if (keyData == (Keys.Control | Keys.S))
-            {
-                BUT_writePIDS_Click(null, null);
-                return true;
-            }
+            // the shortcuts are the [KeyboardShortcut] methods below
+            return KeyboardShortcuts.Handle(this, ref msg, keyData);
+        }
 
-            return false;
+        [KeyboardShortcut(Keys.Control | Keys.S, "Write the changed parameters")]
+        private void ShortcutWrite()
+        {
+            BUT_writePIDS_Click(null, null);
         }
 
         private static string AddNewLinesForTooltip(string text)
@@ -348,7 +350,7 @@ namespace MissionPlanner.Controls
         private void BUT_reset_params_Click(object sender, EventArgs e)
         {
             if (
-                CustomMessageBox.Show("Reset all parameters to default\nAre you sure!!", "Reset",
+                CustomMessageBox.Show("This will reset all params to their default value\nAre you sure?", "Reset",
                     MessageBoxButtons.YesNo) == (int)DialogResult.Yes)
             {
                 try
@@ -578,7 +580,7 @@ namespace MissionPlanner.Controls
                 {
                     list += item + " ";
                 }
-                CustomMessageBox.Show("Missing " + missed + " params\n" + list, "No matching Params", MessageBoxButtons.OK);
+                Common.MessageShowAgain("No matching Params", "Missing " + missed + " params\n" + list);
             }
         }
         private void OnParamsOnSortCompare(object sender, DataGridViewSortCompareEventArgs args)

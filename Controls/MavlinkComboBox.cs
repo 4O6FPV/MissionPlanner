@@ -28,6 +28,18 @@ namespace MissionPlanner.Controls
         [System.ComponentModel.Browsable(true)]
         public event EventHandler ValueUpdated;
 
+        /// <summary>
+        /// Write through ParamWriteQueue instead of blocking the UI thread until the vehicle confirms.
+        /// </summary>
+        [System.ComponentModel.Browsable(true)]
+        public bool WriteInBackground { get; set; }
+
+        /// <summary>
+        /// With WriteInBackground, hold the write until no delayed write has been made for this many ms.
+        /// </summary>
+        [System.ComponentModel.Browsable(true)]
+        public int BackgroundWriteDelay { get; set; }
+
         public MavlinkComboBox()
         {
             this.Enabled = false;
@@ -46,9 +58,11 @@ namespace MissionPlanner.Controls
 
                 _source2 = source;
 
+                this.BeginUpdate();
                 this.DisplayMember = "Value";
                 this.ValueMember = "Key";
                 this.DataSource = source;
+                this.EndUpdate();
 
                 this.ParamName = paramname;
                 this.Name = paramname;
@@ -60,7 +74,9 @@ namespace MissionPlanner.Controls
 
                 var item = paramlist[paramname];
 
-                this.SelectedValue = (int)paramlist[paramname].Value;
+                // Round rather than truncate: REAL32 param round-trips can yield e.g. 28.9999996 for 29,
+                // and (int) would floor that to 28, selecting the wrong option (e.g. Gripper instead of LandingGear).
+                this.SelectedValue = (int)Math.Round(paramlist[paramname].Value);
             }
             else
             {
@@ -76,9 +92,11 @@ namespace MissionPlanner.Controls
 
             _source2 = source;
 
+            this.BeginUpdate();
             this.DisplayMember = "Value";
             this.ValueMember = "Key";
             this.DataSource = source;
+            this.EndUpdate();
 
             this.ParamName = paramname;
             this.Name = paramname;
@@ -92,7 +110,9 @@ namespace MissionPlanner.Controls
 
                 var item = paramlist[paramname];
 
-                this.SelectedValue = (int)paramlist[paramname].Value;
+                // Round rather than truncate: REAL32 param round-trips can yield e.g. 28.9999996 for 29,
+                // and (int) would floor that to 28, selecting the wrong option (e.g. Gripper instead of LandingGear).
+                this.SelectedValue = (int)Math.Round(paramlist[paramname].Value);
             }
 
             base.SelectedIndexChanged += new EventHandler(MavlinkComboBox_SelectedIndexChanged);
@@ -106,7 +126,9 @@ namespace MissionPlanner.Controls
 
             _source = source;
 
+            this.BeginUpdate();
             this.DataSource = Enum.GetNames(source);
+            this.EndUpdate();
 
             this.ParamName = paramname;
             this.Name = paramname;
@@ -118,7 +140,7 @@ namespace MissionPlanner.Controls
 
                 enableControl(true);
 
-                this.Text = Enum.GetName(source, (Int32)paramlist[paramname].Value);
+                this.Text = Enum.GetName(source, (Int32)Math.Round(paramlist[paramname].Value));
             }
 
             base.SelectedIndexChanged += new EventHandler(MavlinkComboBox_SelectedIndexChanged);
@@ -134,6 +156,27 @@ namespace MissionPlanner.Controls
         {
             if (this.SelectedIndexChanged != null)
                 this.SelectedIndexChanged(sender, e);
+
+            if (WriteInBackground && ValueUpdated == null && (_source != null || _source2 != null))
+            {
+                float value;
+                try
+                {
+                    value = _source != null
+                        ? (float)(Int32)Enum.Parse(_source, this.Text)
+                        : (float)(int)this.SelectedValue;
+                }
+                catch
+                {
+                    CustomMessageBox.Show(String.Format(Strings.ErrorSetValueFailed, ParamName), Strings.ERROR);
+                    return;
+                }
+
+                ParamWriteQueue.Write(ParamName, value, null, BackgroundWriteDelay);
+                if (paramname2 != "")
+                    ParamWriteQueue.Write(paramname2, value > 0 ? 1 : 0, null, BackgroundWriteDelay);
+                return;
+            }
 
             if (_source != null)
             {

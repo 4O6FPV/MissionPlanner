@@ -69,14 +69,46 @@ namespace MissionPlanner.Utilities
         private const int CONNECT_TIMEOUT_MILLISECONDS = 25;
 
         /// <summary>
-        /// Loop delay in milliseconds for ADS-B connections to HTTP API endpoints.
+        /// Loop delay in milliseconds for ADS-B connections to HTTP API endpoints. adsb.lol allows 60 requests a
+        /// minute per IP, shared by every GCS behind it; polling every second used all of it and got rate limited
+        /// into gaps long enough for every plane to expire.
         /// </summary>
-        private const int API_LOOP_DELAY_MILLISECONDS = 1000;
+        private const int API_LOOP_DELAY_MILLISECONDS = 3000;
+
+        /// <summary>
+        /// Loop delay for adsb.fi, which allows one request a second (any 4xx counts toward a temporary IP block),
+        /// so just over that. Its data refreshes every 2 s; <see cref="PointLatLngAltHdg.Predict"/> moves planes
+        /// along in between.
+        /// </summary>
+        private const int ADSBFI_LOOP_DELAY_MILLISECONDS = 1100;
 
         /// <summary>
         /// Maximum loop delay in milliseconds for ADS-B connections to HTTP API endpoints.
         /// </summary>
         private const int API_LOOP_DELAY_MAX_MILLISECONDS = 10000;
+
+        /// <summary>
+        /// The default API. adsb.fi's terms: personal, non-commercial use, crediting adsb.fi with a link to https://adsb.fi.
+        /// </summary>
+        public const string DefaultServer = "https://opendata.adsb.fi";
+
+        /// <summary>The previous default, which settings saved with it move off (<see cref="MigrateServer"/>).</summary>
+        private const string PreviousDefaultServer = "https://api.adsb.lol";
+
+        /// <summary>
+        /// Longest Retry-After honoured; adsb.lol's window is a minute.
+        /// </summary>
+        private const int API_RETRY_AFTER_MAX_MILLISECONDS = 60000;
+
+        /// <summary>
+        /// A request that takes longer is abandoned and retried, so one stalled request can't leave the map empty.
+        /// </summary>
+        private static readonly TimeSpan API_REQUEST_TIMEOUT = TimeSpan.FromSeconds(20);
+
+        /// <summary>
+        /// adsb.lol asks API clients to put contact info in their User-Agent and rejects generic ones.
+        /// </summary>
+        private const string API_CONTACT = "contact@titanuas.com";
 
         public adsb()
         {
@@ -87,6 +119,33 @@ namespace MissionPlanner.Utilities
             thisthread.IsBackground = true;
 
             thisthread.Start();
+        }
+
+        /// <summary>A server saved as the previous default follows the new default; any other server is kept.</summary>
+        public static string MigrateServer(string saved)
+        {
+            if (saved != null && string.Equals(saved.TrimEnd('/'), PreviousDefaultServer, StringComparison.OrdinalIgnoreCase))
+                return DefaultServer;
+            return saved;
+        }
+
+        /// <summary>
+        /// The radius query and poll interval for the API at server. adsb.fi has its own path; adsb.lol and the other
+        /// ADSBExchange-style APIs use /v2/point.
+        /// </summary>
+        static void ApiFor(string server, out string pointQuery, out int interval)
+        {
+            if (server.IndexOf("adsb.fi", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                pointQuery = server.EndsWith("/api", StringComparison.OrdinalIgnoreCase)
+                    ? "{0}/v3/lat/{1}/lon/{2}/dist/{3}"
+                    : "{0}/api/v3/lat/{1}/lon/{2}/dist/{3}";
+                interval = ADSBFI_LOOP_DELAY_MILLISECONDS;
+                return;
+            }
+
+            pointQuery = "{0}/v2/point/{1}/{2}/{3}";
+            interval = API_LOOP_DELAY_MILLISECONDS;
         }
 
         public static void Stop()
@@ -134,9 +193,12 @@ namespace MissionPlanner.Utilities
                 {
                     if (!String.IsNullOrEmpty(server) && server.StartsWith("http", StringComparison.InvariantCultureIgnoreCase) && CurrentPosition != PointLatLngAlt.Zero)
                     {
-                        // ADSB Exchange API format - see https://api.adsb.lol/docs
-                        string url = "{0}/v2/point/{1}/{2}/{3}";
-                        var delay = API_LOOP_DELAY_MILLISECONDS;
+                        // ADSB Exchange API format - see https://api.adsb.lol/docs and https://github.com/adsbfi/opendata
+                        string url;
+                        int interval;
+                        ApiFor(server, out url, out interval);
+                        var delay = interval;
+                        var userAgent = (Settings.Instance.UserAgent ?? "TitanPlanner") + " (contact: " + API_CONTACT + ")";
 
                         while (true)
                         {
@@ -144,7 +206,7 @@ namespace MissionPlanner.Utilities
                             var timer = Stopwatch.StartNew();
 
                             string formattedUrl = string.Format(CultureInfo.InvariantCulture, url, server, CurrentPosition.Lat, CurrentPosition.Lng, httpRequestRadius);
-                            var t = Download.GetAsyncWithStatus(formattedUrl);
+                            var t = Download.GetAsyncWithStatus(formattedUrl, userAgent, API_REQUEST_TIMEOUT);
                             t.Wait();
 
                             // Check for long running requests
@@ -155,7 +217,20 @@ namespace MissionPlanner.Utilities
 
                             if (!t.IsFaulted && t.Result.status == System.Net.HttpStatusCode.OK)
                             {
+                                // Back to the normal rate after a failure slowed it down.
+                                delay = interval;
+
                                 var result = JsonConvert.DeserializeObject<RootObject>(t.Result.content);
+
+                                // When each position was measured: seen_pos before the snapshot, which is itself a
+                                // moment old ("now" is in ms; clamped, since the two clocks can differ a little).
+                                var received = DateTime.Now;
+                                double snapshotAge = 0;
+                                if (result.now > 0)
+                                {
+                                    double snapshotMs = result.now < 1e11 ? result.now * 1000.0 : result.now;
+                                    snapshotAge = Math.Max(0, Math.Min(5, (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - snapshotMs) / 1000.0));
+                                }
 
                                 // Increase range if we don't see many planes
                                 if (result.ac.Count < 10)
@@ -165,21 +240,35 @@ namespace MissionPlanner.Utilities
                                 {
                                     // The API sometimes sets this value to either the string "ground" or a JSON Number. This handles that.
                                     int alt = 0;
+                                    bool onGround = false;
                                     if (ac.alt_baro is long intValue)
                                     {
                                         alt = (int)intValue;
                                     }
+                                    else if (ac.alt_baro is string strValue)
+                                    {
+                                        if (strValue == "ground")
+                                        {
+                                            onGround = true;
+                                        }
+                                    }
                                     PointLatLngAltHdg plane = new PointLatLngAltHdg(ac.lat,
                                         ac.lon,
                                         alt * FEET_TO_METERS,
-                                        (float)ac.track,
+                                        (float)(ac.track ?? 0),
                                         ac.gs * KNOTS_TO_CMS,
                                         ac.hex.Trim().ToUpper(),
                                         DateTime.Now)
                                     {
+                                        PositionTime = received.AddSeconds(-(ac.seen_pos + snapshotAge)),
+                                        // Some aircraft report a ground speed but no track; don't move those north.
+                                        TrackKnown = ac.track.HasValue,
                                         VerticalSpeed = ac.baro_rate * FTM_TO_CMS,
                                         CallSign = (ac.flight ?? "").Trim().ToUpper(),
-                                        Squawk = Convert.ToUInt16(ac.squawk, 16) // Convert the hex value back to a raw uint16
+                                        Squawk = Convert.ToUInt16(ac.squawk, 10), // Convert the string into a collquial number representation, so that "1200" becomes 1200.
+                                        Type = (ac.t ?? ""), // NOTE: ac.type is the way the aircraft was detected, not the aircraft type
+                                        Category = (ac.category ?? ""),
+                                        IsOnGround = onGround,
                                     };
 
                                     UpdatePlanePosition(this, plane);
@@ -189,6 +278,10 @@ namespace MissionPlanner.Utilities
                             if (!t.IsFaulted && (int)t.Result.status == 429)
                             {
                                 delay = Math.Min(delay * 2, API_LOOP_DELAY_MAX_MILLISECONDS);
+                                // Retrying sooner than the server says only gets more 429s.
+                                var retryAfter = t.Result.retryAfter;
+                                if (retryAfter.HasValue)
+                                    delay = Math.Max(delay, (int)Math.Min(retryAfter.Value.TotalMilliseconds, API_RETRY_AFTER_MAX_MILLISECONDS));
                                 log.Info("Rate limited, increasing delay to " + delay + "ms");
                             }
                             else
@@ -336,7 +429,7 @@ namespace MissionPlanner.Utilities
             public string year { get; set; }
             public object alt_baro { get; set; }
             public double gs { get; set; }
-            public double track { get; set; }
+            public double? track { get; set; }
             public int baro_rate { get; set; }
             public string squawk { get; set; }
             public string category { get; set; }
@@ -908,7 +1001,7 @@ namespace MissionPlanner.Utilities
                             ushort squawk = 0;
                             try
                             {
-                                squawk = Convert.ToUInt16(strArray[17], 16); // Convert the hex value back to a raw uint16
+                                squawk = Convert.ToUInt16(strArray[17], 10); // Convert the value as the colloquial "1200" -> 1200.
                             }
                             catch { }
 
@@ -1291,12 +1384,51 @@ namespace MissionPlanner.Utilities
 
             public MAVLink.MAV_COLLISION_THREAT_LEVEL ThreatLevel { get; set; }
 
+            /// <summary>
+            /// When the plane was last received; planes are dropped 30 s after it.
+            /// </summary>
             public DateTime Time { get; set; }
+
+            /// <summary>
+            /// When Lat/Lng/Alt were measured, which for an API is a few seconds before <see cref="Time"/>. Left
+            /// unset, it is taken as the time received.
+            /// </summary>
+            public DateTime PositionTime { get; set; }
+
+            /// <summary>
+            /// False when the source gave a speed but no track, so <see cref="Heading"/> is a placeholder.
+            /// </summary>
+            public bool TrackKnown { get; set; } = true;
+
+            /// <summary>Longest a position is carried forward by <see cref="Predict"/>.</summary>
+            public const double MaxPredictSeconds = 10;
+
+            /// <summary>
+            /// Where the aircraft should be at the given time: dead-reckoned from its last position along its track
+            /// at its ground speed and vertical rate, for at most <see cref="MaxPredictSeconds"/>. Feeds update every
+            /// second or few, so this keeps the maps moving smoothly in between. Aircraft on the ground, without a
+            /// track or standing still stay where they were reported.
+            /// </summary>
+            public PointLatLngAlt Predict(DateTime at)
+            {
+                var measured = PositionTime == default(DateTime) ? Time : PositionTime;
+                double dt = (at - measured).TotalSeconds;
+                if (IsOnGround || !TrackKnown || Speed <= 0 || dt <= 0 || measured == default(DateTime))
+                    return new PointLatLngAlt(Lat, Lng, Alt, Tag);
+
+                dt = Math.Min(dt, MaxPredictSeconds);
+                var predicted = new PointLatLngAlt(Lat, Lng, Alt, Tag).newpos(Heading, Speed / 100.0 * dt);
+                predicted.Alt = Alt + VerticalSpeed / 100.0 * dt;
+                return predicted;
+            }
 
             public bool DisplayICAO { get; set; }
 
             public string CallSign { get; set; } = "";
 
+            /// <summary>
+            /// Squawk in colloquially used format - where the decimal value 1200 (0b10010110000) represents what the rest of the world calls 1200.
+            /// </summary>
             public ushort Squawk { get; set; }
 
             /// <summary>
@@ -1309,6 +1441,175 @@ namespace MissionPlanner.Utilities
             public double VerticalSpeed { get; set; }
             public object Raw { get; set; }
             public object Source { get; set; }
+
+            /// <summary>
+            /// The wake vortex category of the aircraft like A1 or A3; see 2.2.3.2.5.2 (https://www.adsbexchange.com/emitter-category-ads-b-do-260b-2-2-3-2-5-2/)
+            /// </summary>
+            public string Category { get; set; }
+            /// <summary>
+            /// The type of aircraft like A380 or B737 pulled from aircraft database.
+            /// </summary>
+            public string Type { get; set; }
+
+            /// <summary>
+            /// A boolean indicating if the aircraft is on the ground
+            /// </summary>
+            public bool IsOnGround { get; set; }
+
+            /// <summary>
+            /// Returns the aircraft's emitter category in MAVLink enum format
+            /// </summary>
+            public MAVLink.ADSB_EMITTER_TYPE GetEmitterCategory()
+            {
+                switch (this.Category)
+                {
+                    case "A0":
+                        return MAVLink.ADSB_EMITTER_TYPE.NO_INFO;
+                    case "A1":
+                        return MAVLink.ADSB_EMITTER_TYPE.LIGHT;
+                    case "A2":
+                        return MAVLink.ADSB_EMITTER_TYPE.SMALL;
+                    case "A3":
+                        return MAVLink.ADSB_EMITTER_TYPE.LARGE;
+                    case "A4":
+                        return MAVLink.ADSB_EMITTER_TYPE.HIGH_VORTEX_LARGE;
+                    case "A5":
+                        return MAVLink.ADSB_EMITTER_TYPE.HEAVY;
+                    case "A6":
+                        return MAVLink.ADSB_EMITTER_TYPE.HIGHLY_MANUV;
+                    case "A7":
+                        return MAVLink.ADSB_EMITTER_TYPE.ROTOCRAFT;
+                    case "B0":
+                        return MAVLink.ADSB_EMITTER_TYPE.UNASSIGNED;
+                    case "B1":
+                        return MAVLink.ADSB_EMITTER_TYPE.GLIDER;
+                    case "B2":
+                        return MAVLink.ADSB_EMITTER_TYPE.LIGHTER_AIR;
+                    case "B3":
+                        return MAVLink.ADSB_EMITTER_TYPE.PARACHUTE;
+                    case "B4":
+                        return MAVLink.ADSB_EMITTER_TYPE.ULTRA_LIGHT;
+                    case "B5":
+                        return MAVLink.ADSB_EMITTER_TYPE.UNASSIGNED2;
+                    case "B6":
+                        return MAVLink.ADSB_EMITTER_TYPE.UAV;
+                    case "B7":
+                        return MAVLink.ADSB_EMITTER_TYPE.SPACE;
+                    case "C0":
+                        return MAVLink.ADSB_EMITTER_TYPE.UNASSGINED3;
+                    case "C1":
+                        return MAVLink.ADSB_EMITTER_TYPE.EMERGENCY_SURFACE;
+                    case "C2":
+                        return MAVLink.ADSB_EMITTER_TYPE.SERVICE_SURFACE;
+                    case "C3":
+                        return MAVLink.ADSB_EMITTER_TYPE.POINT_OBSTACLE;
+                    // C4-C7 aren't defined in MAVLink yet
+                }
+                return MAVLink.ADSB_EMITTER_TYPE.NO_INFO;
+            }
+            public string GetCategoryFriendlyString()
+            {
+                switch (this.Category)
+                {
+                    case "A0":
+                        return "No Info";
+                    case "A1":
+                        return "Light";
+                    case "A2":
+                        return "Small";
+                    case "A3":
+                        return "Large";
+                    case "A4":
+                        return "High Vortex Large";
+                    case "A5":
+                        return "Heavy";
+                    case "A6":
+                        return "Highly Manuv";
+                    case "A7":
+                        return "Rotocraft";
+                    case "B0":
+                        return "Unassigned";
+                    case "B1":
+                        return "Glider";
+                    case "B2":
+                        return "Lighter Air";
+                    case "B3":
+                        return "Parachute";
+                    case "B4":
+                        return "Ultra Light";
+                    case "B5":
+                        return "Unassigned";
+                    case "B6":
+                        return "UAV";
+                    case "B7":
+                        return "Space";
+                    case "C0":
+                        return "Unassigned";
+                    case "C1":
+                        return "Emergency Surface";
+                    case "C2":
+                        return "Service Surface";
+                    case "C3":
+                        return "Point Obstacle";
+                    case "C4":
+                        return "Cluster Obstacle";
+                    case "C5":
+                        return "Line Obstacle";
+                    case "C6":
+                        return "Unassigned";
+                    case "C7":
+                        return "Unassigned";
+                }
+                return this.Category;
+            }
+        }
+        public static string GetEmitterCategoryShort(MAVLink.ADSB_EMITTER_TYPE category)
+        {
+            switch (category)
+            {
+                case MAVLink.ADSB_EMITTER_TYPE.NO_INFO:
+                    return "A0";
+                case MAVLink.ADSB_EMITTER_TYPE.LIGHT:
+                    return "A1";
+                case MAVLink.ADSB_EMITTER_TYPE.SMALL:
+                    return "A2";
+                case MAVLink.ADSB_EMITTER_TYPE.LARGE:
+                    return "A3";
+                case MAVLink.ADSB_EMITTER_TYPE.HIGH_VORTEX_LARGE:
+                    return "A4";
+                case MAVLink.ADSB_EMITTER_TYPE.HEAVY:
+                    return "A5";
+                case MAVLink.ADSB_EMITTER_TYPE.HIGHLY_MANUV:
+                    return "A6";
+                case MAVLink.ADSB_EMITTER_TYPE.ROTOCRAFT:
+                    return "A7";
+                case MAVLink.ADSB_EMITTER_TYPE.UNASSIGNED:
+                    return "B0";
+                case MAVLink.ADSB_EMITTER_TYPE.GLIDER:
+                    return "B1";
+                case MAVLink.ADSB_EMITTER_TYPE.LIGHTER_AIR:
+                    return "B2";
+                case MAVLink.ADSB_EMITTER_TYPE.PARACHUTE:
+                    return "B3";
+                case MAVLink.ADSB_EMITTER_TYPE.ULTRA_LIGHT:
+                    return "B4";
+                case MAVLink.ADSB_EMITTER_TYPE.UNASSIGNED2:
+                    return "B5";
+                case MAVLink.ADSB_EMITTER_TYPE.UAV:
+                    return "B6";
+                case MAVLink.ADSB_EMITTER_TYPE.SPACE:
+                    return "B7";
+                case MAVLink.ADSB_EMITTER_TYPE.UNASSGINED3:
+                    return "C0";
+                case MAVLink.ADSB_EMITTER_TYPE.EMERGENCY_SURFACE:
+                    return "C1";
+                case MAVLink.ADSB_EMITTER_TYPE.SERVICE_SURFACE:
+                    return "C2";
+                case MAVLink.ADSB_EMITTER_TYPE.POINT_OBSTACLE:
+                    return "C3";
+            }
+            return "";
         }
     }
+
 }

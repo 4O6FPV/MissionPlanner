@@ -161,7 +161,7 @@ namespace MissionPlanner.Utilities
 
             string output = "";
 
-            if (DialogResult.OK != InputBox.Show("POI", "Enter ID", ref output))
+            if (DialogResult.OK != InputBox.Show("POI", "POI Name:", ref output))
                 return;
 
             POIAdd(Point, output);
@@ -191,7 +191,7 @@ namespace MissionPlanner.Utilities
 
             string output = "";
 
-            if (DialogResult.OK != InputBox.Show("POI", "Enter ID", ref output))
+            if (DialogResult.OK != InputBox.Show("POI", "POI Name:", ref output))
                 return;
 
             for (int a = 0; a < POI.POIs.Count; a++)

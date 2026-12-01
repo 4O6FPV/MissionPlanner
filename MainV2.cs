@@ -49,6 +49,7 @@ using DroneCAN;
 
 namespace MissionPlanner
 {
+    [KeyboardShortcutScope("Everywhere", 0)]
     public partial class MainV2 : Form
     {
         private static readonly ILog log =
@@ -371,6 +372,9 @@ namespace MissionPlanner
 
         private Utilities.adsb _adsb;
 
+        private readonly System.Collections.Generic.List<string> _pendingParamToasts = new System.Collections.Generic.List<string>();
+        private readonly System.Windows.Forms.Timer _paramToastTimer = new System.Windows.Forms.Timer();
+
         public bool EnableADSB
         {
             get { return _adsb != null; }
@@ -380,8 +384,9 @@ namespace MissionPlanner
                 {
                     _adsb = new Utilities.adsb();
 
-                    if (Settings.Instance["adsbserver"] != null)
-                        Utilities.adsb.server = Settings.Instance["adsbserver"];
+                    var adsbServer = Utilities.adsb.MigrateServer(Settings.Instance["adsbserverv2"] ?? Settings.Instance["adsbserver"]);
+                    if (adsbServer != null)
+                        Utilities.adsb.server = adsbServer;
                     if (Settings.Instance["adsbport"] != null)
                         Utilities.adsb.serverport = int.Parse(Settings.Instance["adsbport"].ToString());
                 }
@@ -466,6 +471,12 @@ namespace MissionPlanner
         }
 
         public static bool speech_armed_only = false;
+
+        /// <summary>
+        /// Auto-connect to USB ArduPilot/MAVLink devices when plugged in
+        /// </summary>
+        private Utilities.USBAutoConnect _usbAutoConnect;
+
         public static bool speechEnabled()
         {
             if (speechEngine == null)
@@ -597,7 +608,7 @@ namespace MissionPlanner
         public void updateLayout(object sender, EventArgs e)
         {
             MenuSimulation.Visible = DisplayConfiguration.displaySimulation;
-            MenuHelp.Visible = DisplayConfiguration.displayHelp;
+            MenuHelp.Visible = false;
             MissionPlanner.Controls.BackstageView.BackstageView.Advanced = DisplayConfiguration.isAdvancedMode;
 
             // force autohide on
@@ -679,6 +690,38 @@ namespace MissionPlanner
                 }
             };
 
+            MAVLinkInterface.ParamWritten += OnParamWritten;
+            _paramToastTimer.Interval = 500;
+            _paramToastTimer.Tick += (s, e) =>
+            {
+                _paramToastTimer.Stop();
+
+                var toDisplay = new List<string>(_pendingParamToasts);
+                _pendingParamToasts.Clear();
+
+                if (toDisplay.Count == 0 || IsDisposed)
+                    return;
+
+                var maxDisplay = 10;
+                var lines = toDisplay.Count > maxDisplay ? toDisplay.GetRange(0, maxDisplay) : toDisplay;
+                var extra = toDisplay.Count - lines.Count;
+
+                var builder = new StringBuilder();
+                builder.AppendLine("Params written:");
+                foreach (var name in lines)
+                {
+                    builder.AppendLine($"{name}");
+                }
+
+                if (extra > 0)
+                {
+                    builder.AppendLine($"+{extra} more...");
+                }
+
+                var toast = new ParamWriteToast(builder.ToString().TrimEnd(), this);
+                toast.Show(this);
+            };
+
             uint configuredGcsId;
             if (uint.TryParse(Settings.Instance["gcsid"], out configuredGcsId))
                 MAVLinkInterface.gcssysid = configuredGcsId;
@@ -715,13 +758,22 @@ namespace MissionPlanner
                 if (File.Exists($"{running_directory}custom.mpsystheme"))
                     Settings.Instance["theme"] = "custom.mpsystheme";
                 else
-                    Settings.Instance["theme"] = "BurntKermit.mpsystheme";
+                    Settings.Instance["theme"] = "titandynamics.mpsystheme";
             }
 
             ThemeManager.LoadTheme(Settings.Instance["theme"]);
 
             Utilities.ThemeManager.ApplyThemeTo(this);
 
+            // Configure autohide menu button - thin gray bar with green hover
+            menu.Text = "";
+            menu.Height = 4;
+            menu.Dock = DockStyle.Top;
+            var grayColor = Color.FromArgb(0x55, 0x55, 0x55);
+            menu.BGGradTop = grayColor;
+            menu.BGGradBot = grayColor;
+            menu.Outline = grayColor;
+            menu.ColorMouseOver = Color.FromArgb(100, 0x94, 0xc1, 0x1f); // Semi-transparent green on hover
 
             // define default basestream
             comPort.BaseStream = new SerialPort();
@@ -939,45 +991,60 @@ namespace MissionPlanner
             if (Settings.Instance["CHK_hudshow"] != null)
                 GCSViews.FlightData.myhud.hudon = bool.Parse(Settings.Instance["CHK_hudshow"].ToString());
 
+            var startFullscreen = Settings.Instance.GetBoolean("always_fullscreen", true);
+
             try
             {
-                if (Settings.Instance["MainLocX"] != null && Settings.Instance["MainLocY"] != null)
+                if (!startFullscreen)
                 {
-                    this.StartPosition = FormStartPosition.Manual;
-                    Point startpos = new Point(Settings.Instance.GetInt32("MainLocX"),
-                        Settings.Instance.GetInt32("MainLocY"));
-
-                    // fix common bug which happens when user removes a monitor, the app shows up
-                    // offscreen and it is very hard to move it onscreen.  Also happens with
-                    // remote desktop a lot.  So this only restores position if the position
-                    // is visible.
-                    foreach (Screen s in Screen.AllScreens)
+                    if (Settings.Instance["MainLocX"] != null && Settings.Instance["MainLocY"] != null)
                     {
-                        if (s.WorkingArea.Contains(startpos))
+                        this.StartPosition = FormStartPosition.Manual;
+                        Point startpos = new Point(Settings.Instance.GetInt32("MainLocX"),
+                            Settings.Instance.GetInt32("MainLocY"));
+
+                        // fix common bug which happens when user removes a monitor, the app shows up
+                        // offscreen and it is very hard to move it onscreen.  Also happens with
+                        // remote desktop a lot.  So this only restores position if the position
+                        // is visible.
+                        foreach (Screen s in Screen.AllScreens)
                         {
-                            this.Location = startpos;
-                            break;
+                            if (s.WorkingArea.Contains(startpos))
+                            {
+                                this.Location = startpos;
+                                break;
+                            }
+                        }
+
+                    }
+
+                    if (Settings.Instance["MainMaximised"] != null)
+                    {
+                        this.WindowState =
+                            (FormWindowState) Enum.Parse(typeof(FormWindowState), Settings.Instance["MainMaximised"]);
+                        // dont allow minimised start state
+                        if (this.WindowState == FormWindowState.Minimized)
+                        {
+                            this.WindowState = FormWindowState.Normal;
+                            this.Location = new Point(100, 100);
                         }
                     }
-
-                }
-
-                if (Settings.Instance["MainMaximised"] != null)
-                {
-                    this.WindowState =
-                        (FormWindowState) Enum.Parse(typeof(FormWindowState), Settings.Instance["MainMaximised"]);
-                    // dont allow minimised start state
-                    if (this.WindowState == FormWindowState.Minimized)
+                    else
                     {
-                        this.WindowState = FormWindowState.Normal;
-                        this.Location = new Point(100, 100);
+                        // Default to maximized on fresh install
+                        this.WindowState = FormWindowState.Maximized;
                     }
-                }
 
-                if (Settings.Instance["MainHeight"] != null)
-                    this.Height = Settings.Instance.GetInt32("MainHeight");
-                if (Settings.Instance["MainWidth"] != null)
-                    this.Width = Settings.Instance.GetInt32("MainWidth");
+                    if (Settings.Instance["MainHeight"] != null)
+                        this.Height = Settings.Instance.GetInt32("MainHeight");
+                    if (Settings.Instance["MainWidth"] != null)
+                        this.Width = Settings.Instance.GetInt32("MainWidth");
+                }
+                else
+                {
+                    this.StartPosition = FormStartPosition.CenterScreen;
+                    this.WindowState = FormWindowState.Maximized;
+                }
 
                 // set presaved default telem rates
                 if (Settings.Instance["CMB_rateattitude"] != null)
@@ -1088,15 +1155,14 @@ namespace MissionPlanner
 
             if (Program.IconFile != null)
             {
-                this.Icon = Icon.FromHandle(((Bitmap) Program.IconFile).GetHicon());
+                this.Icon = ThemeManager.FormIcon;
             }
 
-            MenuArduPilot.Image = new Bitmap(Properties.Resources._0d92fed790a3a70170e61a86db103f399a595c70,
-                (int) (200), 31);
+            var logoImage = ThemeManager.IsDarkTheme
+                ? Properties.Resources.TD_MP
+                : Properties.Resources.TD_MP_light;
+            MenuArduPilot.Image = new Bitmap(logoImage, (int)(200), 31);
             MenuArduPilot.Width = MenuArduPilot.Image.Width;
-
-            if (Program.Logo2 != null)
-                MenuArduPilot.Image = Program.Logo2;
 
             Application.DoEvents();
 
@@ -1164,10 +1230,10 @@ namespace MissionPlanner
             }
         }
 
-        public void switchicons(menuicons icons)
+        public void switchicons(menuicons icons, bool force = false)
         {
             //Check if we starting
-            if (displayicons != null)
+            if (displayicons != null && !force)
             {
                 // dont update if no change
                 if (displayicons.GetType() == icons.GetType())
@@ -1180,13 +1246,14 @@ namespace MissionPlanner
 
             MainMenu.BackgroundImage = displayicons.bg;
 
-            MenuFlightData.Image = displayicons.fd;
-            MenuFlightPlanner.Image = displayicons.fp;
-            MenuInitConfig.Image = displayicons.initsetup;
-            MenuSimulation.Image = displayicons.sim;
-            MenuConfigTune.Image = displayicons.config_tuning;
+            // Use new unified icons with theme recoloring
+            MenuFlightData.Image = ThemeManager.RecolorMenuIcon(Properties.Resources.icon_fly);
+            MenuFlightPlanner.Image = ThemeManager.RecolorMenuIcon(Properties.Resources.icon_plan);
+            MenuInitConfig.Image = ThemeManager.RecolorMenuIcon(Properties.Resources.icon_setup);
+            MenuSimulation.Image = ThemeManager.RecolorMenuIcon(Properties.Resources.icon_sitl);
+            MenuConfigTune.Image = ThemeManager.RecolorMenuIcon(Properties.Resources.icon_config);
             MenuConnect.Image = displayicons.connect;
-            MenuHelp.Image = displayicons.help;
+            MenuHelp.Image = ThemeManager.RecolorMenuIcon(displayicons.help);
 
 
             MenuFlightData.ForeColor = ThemeManager.TextColor;
@@ -1219,12 +1286,17 @@ namespace MissionPlanner
                     plane.Alt = adsb.Alt;
                     plane.Heading = adsb.Heading;
                     plane.Time = DateTime.Now;
+                    plane.PositionTime = adsb.PositionTime == default(DateTime) ? plane.Time : adsb.PositionTime;
+                    plane.TrackKnown = adsb.TrackKnown;
                     plane.CallSign = adsb.CallSign;
                     plane.Squawk = adsb.Squawk;
                     plane.Raw = adsb.Raw;
                     plane.Speed = adsb.Speed;
                     plane.VerticalSpeed = adsb.VerticalSpeed;
                     plane.Source = sender;
+                    plane.Category = adsb.Category;
+                    plane.Type = adsb.Type;
+                    plane.IsOnGround = adsb.IsOnGround;
                     instance.adsbPlanes[id] = plane;
                 }
                 else
@@ -1234,7 +1306,8 @@ namespace MissionPlanner
                         new adsb.PointLatLngAltHdg(adsb.Lat, adsb.Lng,
                                 adsb.Alt, adsb.Heading, adsb.Speed, id,
                                 DateTime.Now)
-                            {CallSign = adsb.CallSign, Squawk = adsb.Squawk, Raw = adsb.Raw, Source = sender, VerticalSpeed = adsb.VerticalSpeed};
+                            {CallSign = adsb.CallSign, Squawk = adsb.Squawk, Raw = adsb.Raw, Source = sender, Category = adsb.Category, Type = adsb.Type, IsOnGround = adsb.IsOnGround, VerticalSpeed = adsb.VerticalSpeed,
+                             PositionTime = adsb.PositionTime == default(DateTime) ? DateTime.Now : adsb.PositionTime, TrackKnown = adsb.TrackKnown};
                 }
             }
         }
@@ -1248,11 +1321,26 @@ namespace MissionPlanner
             if (this.connectionStatsForm != null && connectionStatsForm.Visible)
             {
                 // else the form is already showing.  reset the stats
-                this.connectionStatsForm.Controls.Clear();
-                _connectionStats = new ConnectionStats(comPort);
-                this.connectionStatsForm.Controls.Add(_connectionStats);
-                ThemeManager.ApplyThemeTo(this.connectionStatsForm);
+                AttachConnectionStats();
             }
+        }
+
+        /// <summary>
+        /// Fills the Link Stats window with a new stats control for the current link and returns the control's
+        /// designed size.
+        /// </summary>
+        private Size AttachConnectionStats()
+        {
+            // disposing (not just removing) the old control stops its updates
+            foreach (var old in this.connectionStatsForm.Controls.Cast<Control>().ToList())
+                old.Dispose();
+
+            _connectionStats = new ConnectionStats(comPort);
+            var size = _connectionStats.Size;
+            _connectionStats.Dock = DockStyle.Fill;
+            this.connectionStatsForm.Controls.Add(_connectionStats);
+            ThemeManager.ApplyThemeTo(this.connectionStatsForm);
+            return size;
         }
 
         private void ShowConnectionStatsForm()
@@ -1262,19 +1350,16 @@ namespace MissionPlanner
                 // If the form has been closed, or never shown before, we need all new stuff
                 this.connectionStatsForm = new Form
                 {
-                    Width = 430,
-                    Height = 180,
                     MaximizeBox = false,
                     MinimizeBox = false,
                     FormBorderStyle = FormBorderStyle.FixedDialog,
-                    Text = Strings.LinkStats
+                    Text = Strings.LinkStats,
+                    TopMost = true
                 };
                 // Change the connection stats control, so that when/if the connection stats form is showing,
                 // there will be something to see
-                this.connectionStatsForm.Controls.Clear();
-                _connectionStats = new ConnectionStats(comPort);
-                this.connectionStatsForm.Controls.Add(_connectionStats);
-                this.connectionStatsForm.Width = _connectionStats.Width;
+                // size the inside to the stats, so the borders don't cut off the right of the graph
+                this.connectionStatsForm.ClientSize = AttachConnectionStats();
             }
 
             this.connectionStatsForm.Show();
@@ -1397,6 +1482,10 @@ namespace MissionPlanner
         public void doDisconnect(MAVLinkInterface comPort)
         {
             log.Info("We are disconnecting");
+
+            // Reset auto-connect flag so it can try again on next plug-in
+            _usbAutoConnect?.ResetState();
+
             try
             {
                 if (speechEngine != null) // cancel all pending speech
@@ -1636,7 +1725,7 @@ namespace MissionPlanner
                 catch (Exception exp2)
                 {
                     log.Error(exp2);
-                    CustomMessageBox.Show(Strings.Failclog);
+                    Common.MessageShowAgain("Log Creation Failed", Strings.Failclog);
                 } // soft fail
 
                 // reset connect time - for timeout functions
@@ -1670,6 +1759,7 @@ namespace MissionPlanner
                         File.ReadAllText(comPort.MAV.ParamCachePath).FromJSON<MAVLink.MAVLinkParamList>()
                             .ForEach(a => comPort.MAV.param.Add(a));
                         comPort.MAV.param.TotalReported = comPort.MAV.param.TotalReceived;
+                        comPort.OnParamListChanged();
                     }
                     else
                     {
@@ -1680,6 +1770,8 @@ namespace MissionPlanner
                                 try
                                 {
                                     comPort.getParamListMavftp(comPort.MAV.sysid, comPort.MAV.compid);
+                                    // pages showing params reload on this, as after a getParamList
+                                    this.BeginInvokeIfRequired(() => comPort.OnParamListChanged());
                                 }
                                 catch
                                 {
@@ -1761,7 +1853,6 @@ namespace MissionPlanner
                         // only do it if we are connected.
                         if (comPort.BaseStream.IsOpen)
                         {
-                            MenuFlightPlanner_Click(null, null);
                             FlightPlanner.BUT_read_Click(null, null);
                         }
                     }
@@ -2001,6 +2092,41 @@ namespace MissionPlanner
             }
         }
 
+        private void OnParamWritten(string paramName)
+        {
+            if (IsDisposed || !IsHandleCreated)
+                return;
+
+            BeginInvoke((Action)(() =>
+            {
+                if (IsDisposed)
+                    return;
+
+                var namePart = string.IsNullOrWhiteSpace(paramName) ? "Param" : paramName;
+
+                _pendingParamToasts.Add(namePart);
+                _paramToastTimer.Stop();
+                _paramToastTimer.Start();
+            }));
+        }
+
+
+        /// <summary>
+        /// Ensure we hide/tear down 3D map first so close doesn't get "consumed" by its window.
+        /// </summary>
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            try
+            {
+                FlightData?.ForceHide3DMap();
+                FlightData?.Dispose3DMap();
+            }
+            catch
+            {
+            }
+
+            base.OnFormClosing(e);
+        }
 
         /// <summary>
         /// overriding the OnCLosing is a bit cleaner than handling the event, since it
@@ -2015,17 +2141,23 @@ namespace MissionPlanner
 
             log.Info("MainV2_FormClosing");
 
+            MAVLinkInterface.ParamWritten -= OnParamWritten;
+            _paramToastTimer.Stop();
+
             log.Info("GMaps write cache");
             // speed up tile saving on exit
             GMap.NET.GMaps.Instance.CacheOnIdleRead = false;
             GMap.NET.GMaps.Instance.BoostCacheEngine = true;
 
-            Settings.Instance["MainHeight"] = this.Height.ToString();
-            Settings.Instance["MainWidth"] = this.Width.ToString();
+            var startFullscreen = Settings.Instance.GetBoolean("always_fullscreen", true);
+            if (!startFullscreen)
+            {
+                Settings.Instance["MainHeight"] = this.Height.ToString();
+                Settings.Instance["MainWidth"] = this.Width.ToString();
+                Settings.Instance["MainLocX"] = this.Location.X.ToString();
+                Settings.Instance["MainLocY"] = this.Location.Y.ToString();
+            }
             Settings.Instance["MainMaximised"] = this.WindowState.ToString();
-
-            Settings.Instance["MainLocX"] = this.Location.X.ToString();
-            Settings.Instance["MainLocY"] = this.Location.Y.ToString();
 
             log.Info("close logs");
 
@@ -2078,7 +2210,7 @@ namespace MissionPlanner
             CotSender.Current?.Stop();
 
             log.Info("stop GStreamer");
-            GCSViews.FlightData.hudGStreamer.Stop();
+            GCSViews.FlightData.StopHudGStreamer();
 
             log.Info("closing vlcrender");
             try
@@ -2144,6 +2276,15 @@ namespace MissionPlanner
             }
 
             log.Info("closing MyView");
+
+            try
+            {
+                // Ensure the 3D map is torn down before disposing views to avoid lingering GL contexts
+                FlightData?.Dispose3DMap();
+            }
+            catch
+            {
+            }
 
             // close all tabs
             MyView.Dispose();
@@ -2263,8 +2404,10 @@ namespace MissionPlanner
         /// </summary>
         private async void joysticksend()
         {
-            float rate = 50; // 1000 / 50 = 20 hz
+            // the least time between packets in ms, half the joystick's period (set each time round)
+            float rate = 50;
             int count = 0;
+            var sinceSend = System.Diagnostics.Stopwatch.StartNew();
 
             DateTime lastratechange = DateTime.Now;
 
@@ -2281,6 +2424,17 @@ namespace MissionPlanner
                         log.Error("Mono: closing joystick thread");
                         break;
                     }
+
+                    // each reading of the joystick goes out as soon as it is taken, at the joystick's rate;
+                    // without a joystick, look again shortly
+                    var reading = joystick;
+                    if (reading != null && reading.enabled)
+                        await reading.WaitForReading(TimeSpan.FromMilliseconds(100)).ConfigureAwait(false);
+                    else
+                        await Task.Delay(40).ConfigureAwait(false);
+
+                    // half a period, so a reading a little early still goes
+                    rate = 500f / Joystick.JoystickBase.RateHz;
 
                     if (!MONO)
                     {
@@ -2370,7 +2524,7 @@ namespace MissionPlanner
                                 if (joystick.getJoystickAxis(18) != Joystick.joystickaxis.None)
                                     rc.chan18_raw = (ushort) MainV2.comPort.MAV.cs.rcoverridech18;
 
-                                if (lastjoystick.AddMilliseconds(rate) < DateTime.Now)
+                                if (sinceSend.Elapsed.TotalMilliseconds >= rate)
                                 {
                                     /*
                                 if (MainV2.comPort.MAV.cs.rssi > 0 && MainV2.comPort.MAV.cs.remrssi > 0)
@@ -2418,6 +2572,7 @@ namespace MissionPlanner
 
                                         count++;
                                         lastjoystick = DateTime.Now;
+                                        sinceSend.Restart();
                                     }
                                 }
                             }
@@ -2436,7 +2591,7 @@ namespace MissionPlanner
                                 if (joystick.getJoystickAxis(4) != Joystick.joystickaxis.None)
                                     rc.r = MainV2.comPort.MAV.cs.rcoverridech4;
 
-                                if (lastjoystick.AddMilliseconds(rate) < DateTime.Now)
+                                if (sinceSend.Elapsed.TotalMilliseconds >= rate)
                                 {
                                     if (!comPort.BaseStream.IsOpen)
                                         continue;
@@ -2454,13 +2609,12 @@ namespace MissionPlanner
 
                                         count++;
                                         lastjoystick = DateTime.Now;
+                                        sinceSend.Restart();
                                     }
                                 }
                             }
                         }
                     }
-
-                    await Task.Delay(40).ConfigureAwait(false);
                 }
                 catch
                 {
@@ -3117,6 +3271,7 @@ namespace MissionPlanner
                 return;
             adsbThread = true;
             ADSBThreadRunner.Reset();
+            DateTime lastSpeech = DateTime.Now;
             while (adsbThread)
             {
                 await Task.Delay(1000).ConfigureAwait(false); // run every 1000 ms
@@ -3149,7 +3304,7 @@ namespace MissionPlanner
                 packet.altitude_type = (byte)MAVLink.ADSB_ALTITUDE_TYPE.GEOMETRIC;
                 packet.callsign = currentPlane.CallSign.MakeBytes();
                 packet.squawk = currentPlane.Squawk;
-                packet.emitter_type = (byte)MAVLink.ADSB_EMITTER_TYPE.NO_INFO;
+                packet.emitter_type = ((byte)currentPlane.GetEmitterCategory());
                 packet.heading = (ushort)(currentPlane.Heading * 100);
                 packet.lat = (int)(currentPlane.Lat * 1e7);
                 packet.lon = (int)(currentPlane.Lng * 1e7);
@@ -3169,7 +3324,77 @@ namespace MissionPlanner
 
                 //send to current connected
                 MainV2.comPort.sendPacket(packet, MainV2.comPort.MAV.sysid, MainV2.comPort.MAV.compid);
+                // Speech alert if plane is too close
+                var closestPlane = relevantPlanes.FirstOrDefault();
+                if (
+                    lastSpeech.AddSeconds(5) < DateTime.Now &&
+                    closestPlane != null &&
+                    closestPlane.GetDistance(ourLocation) < 10000 &&
+                    Math.Abs(closestPlane.Alt - comPort.MAV.cs.altasl) < 1000
+                )
+                {
+                    if (speechEnable && speechEngine != null)
+                    {
+                        if (Settings.Instance.GetBoolean("speechadsbenabled"))
+                        {
 
+                            // Bearing to traffic from our plane
+                            int bearingToTraffic = (int)ourLocation.GetBearing(closestPlane);
+                            
+                            // Heading of our plane
+                            int heading = (int)comPort.MAV.cs.yaw;
+
+                            // Calculate the bearing to traffic relative to our heading
+                            bearingToTraffic = (bearingToTraffic - heading + 360) % 360;
+                            int clock = (int)Math.Round(bearingToTraffic / 30.0, MidpointRounding.AwayFromZero);
+                            if (clock == 0)
+                            {
+                                clock = 12;
+                            }
+                            // Log it including callsign
+                            log.InfoFormat("Traffic: {0} {1}; {2} {3}",
+                                bearingToTraffic,
+                                closestPlane.Alt > ourLocation.Alt ? "high" : "low",
+                                closestPlane.CallSign,
+                                closestPlane.Tag
+                            );
+                            string verticalDirection = closestPlane.Alt > ourLocation.Alt ? "high" : "low";
+                            string recommendedAction = closestPlane.Alt > ourLocation.Alt ? "descend" : "climb";
+                            string speech = "";
+                            // Switch message urgency based on proximity
+                            if (closestPlane.GetDistance(ourLocation) < 1000)
+                            {
+                                // Peak urgency, start with the recommended action
+                                speech = string.Format("{2} NOW! {2} NOW! Traffic {0} O'Clock {1}",
+                                    clock,
+                                    verticalDirection,
+                                    recommendedAction
+                                );
+                            }
+                            else if (closestPlane.GetDistance(ourLocation) < 5000)
+                            {
+                                // High urgency
+                                speech = string.Format("Traffic Close! {0} O'Clock {1}; {2};",
+                                    clock,
+                                    verticalDirection,
+                                    recommendedAction
+                                );
+                            }
+                            else
+                            {
+                                // Low urgency
+                                speech = string.Format("Traffic; {0} O'Clock {1};",
+                                    clock,
+                                    verticalDirection
+                                );
+                            }
+
+                            MainV2.speechEngine.SpeakAsync(speech);
+                            lastSpeech = DateTime.Now;
+                        }
+                    }
+
+                }
             }
 
         }
@@ -3198,6 +3423,9 @@ namespace MissionPlanner
             MyView.AddScreen(new MainSwitcher.Screen("Simulation", Simulation, true));
             MyView.AddScreen(new MainSwitcher.Screen("Help", typeof(GCSViews.Help), false));
 
+            // highlight the tab of whichever screen is shown, including switches made in code (SITL start, connect)
+            MyView.ScreenShown += MyView_ScreenShown;
+
             try
             {
                 if (Control.ModifierKeys == Keys.Shift)
@@ -3222,7 +3450,6 @@ namespace MissionPlanner
             {
                 this.PerformLayout();
                 MenuFlightPlanner_Click(this, e);
-                MainMenu_ItemClicked(this, new ToolStripItemClickedEventArgs(MenuFlightPlanner));
             }
             else
             {
@@ -3230,7 +3457,6 @@ namespace MissionPlanner
                 log.Info("show FlightData");
                 MenuFlightData_Click(this, e);
                 log.Info("show FlightData... Done");
-                MainMenu_ItemClicked(this, new ToolStripItemClickedEventArgs(MenuFlightData));
             }
 
             // for long running tasks using own threads.
@@ -3341,6 +3567,15 @@ namespace MissionPlanner
             {
                 try
                 {
+                    // Skip auto-connect if we already have an open MAVLink connection (e.g., user connected via UDP/serial)
+                    bool alreadyConnected = (MainV2.comPort?.BaseStream?.IsOpen == true) ||
+                                             (Comports?.Any(cp => cp?.BaseStream?.IsOpen == true) == true);
+                    if (alreadyConnected)
+                    {
+                        log.Info("AutoConnect ignored: MAVLink connection already active");
+                        return;
+                    }
+
                     log.Info("AutoConnect.NewMavlinkConnection " + serial.PortName);
                     MainV2.instance.BeginInvoke((Action) delegate
                     {
@@ -3398,7 +3633,7 @@ namespace MissionPlanner
                             }
                         }
 
-                        GCSViews.FlightData.hudGStreamer.Start(gststring);
+                        GCSViews.FlightData.StartHudGStreamer(gststring);
                     }
                     catch (Exception ex)
                     {
@@ -3444,6 +3679,9 @@ namespace MissionPlanner
                         GCSViews.FlightData.myhud.bgimage = null;
                         return;
                     }
+
+                    // On first frame, clear bgimage to reset aspect ratio
+                    GCSViews.FlightData.OnHudGStreamerNewFrame();
 
                     var old = GCSViews.FlightData.myhud.bgimage;
                     GCSViews.FlightData.myhud.bgimage = new Bitmap(image.Width, image.Height, 4 * image.Width,
@@ -3673,17 +3911,11 @@ namespace MissionPlanner
 
             try
             {
-                // single update check per day - in a seperate thread
-                if (Settings.Instance["update_check"] != DateTime.Now.ToShortDateString())
-                {
-                    System.Threading.ThreadPool.QueueUserWorkItem(checkupdate);
-                    Settings.Instance["update_check"] = DateTime.Now.ToShortDateString();
-                }
-                else if (Settings.Instance.GetBoolean("beta_updates") == true)
-                {
+                if (Settings.Instance.GetBoolean("beta_updates") == true)
                     MissionPlanner.Utilities.Update.dobeta = true;
-                    System.Threading.ThreadPool.QueueUserWorkItem(checkupdate);
-                }
+
+                // in a seperate thread; a new release is offered once a day, a new development build on every launch
+                System.Threading.ThreadPool.QueueUserWorkItem(checkupdate);
             }
             catch (Exception ex)
             {
@@ -3824,7 +4056,7 @@ namespace MissionPlanner
                                 {
                                     try
                                     {
-                                        var st = GCSViews.FlightData.hudGStreamer.Start(cmds["gstream"]);
+                                        var st = GCSViews.FlightData.StartHudGStreamer(cmds["gstream"]);
                                         if (st == null)
                                         {
                                             // prevent spam
@@ -3875,11 +4107,87 @@ namespace MissionPlanner
             GMapMarkerBase.DisplayNavBearingSetting = Settings.Instance.GetBoolean("GMapMarkerBase_DisplayNavBearing", true);
             GMapMarkerBase.DisplayRadiusSetting = Settings.Instance.GetBoolean("GMapMarkerBase_DisplayRadius", true);
             GMapMarkerBase.DisplayTargetSetting = Settings.Instance.GetBoolean("GMapMarkerBase_DisplayTarget", true);
-            var inactiveDisplayStyle = GMapMarkerBase.InactiveDisplayStyleEnum.Normal;
-            string inactiveDisplayStyleStr = Settings.Instance.GetString("GMapMarkerBase_InactiveDisplayStyle", inactiveDisplayStyle.ToString());
+            // Vehicles other than the selected one are faded by default. The older key was saved at every start, Normal
+            // included, so of its values only Hidden was a choice.
+            var inactiveDisplayStyle = GMapMarkerBase.InactiveDisplayStyleEnum.Transparent;
+            string inactiveDisplayStyleStr = Settings.Instance.GetString("GMapMarkerBase_InactiveStyle",
+                Settings.Instance.GetString("GMapMarkerBase_InactiveDisplayStyle") == "Hidden" ? "Hidden" : inactiveDisplayStyle.ToString());
             Enum.TryParse(inactiveDisplayStyleStr, out inactiveDisplayStyle);
             GMapMarkerBase.InactiveDisplayStyle = inactiveDisplayStyle;
-            Settings.Instance["GMapMarkerBase_InactiveDisplayStyle"] = inactiveDisplayStyle.ToString();
+            Settings.Instance["GMapMarkerBase_InactiveStyle"] = inactiveDisplayStyle.ToString();
+
+            // Initialize auto-connect USB feature (default ON)
+            InitializeUSBAutoConnect();
+            SetAutoConnectUSB(Settings.Instance.GetBoolean("auto_connect_usb", true));
+        }
+
+        private void InitializeUSBAutoConnect()
+        {
+            _usbAutoConnect = new Utilities.USBAutoConnect(
+                isConnected: () => comPort.BaseStream.IsOpen,
+                shouldBlock: () => IsOnInstallFirmwareScreen(),
+                deviceChangedSubscribe: handler => DeviceChanged += handler,
+                deviceChangedUnsubscribe: handler => DeviceChanged -= handler,
+                refreshPortList: () => this.BeginInvokeIfRequired(() => PopulateSerialportList()),
+                showToast: msg => this.BeginInvokeIfRequired(() =>
+                {
+                    var toast = new Controls.ParamWriteToast(msg, this);
+                    toast.Show(this);
+                }),
+                connect: port => this.BeginInvokeIfRequired(() =>
+                {
+                    try
+                    {
+                        if (comPort.BaseStream.IsOpen || IsOnInstallFirmwareScreen())
+                            return;
+
+                        var portIndex = _connectionControl.CMB_serialport.Items.IndexOf(port);
+                        if (portIndex < 0)
+                        {
+                            log.Warn("Auto-connect: Port " + port + " not found in list");
+                            // Fallback to AUTO
+                            portIndex = 0;
+                        }
+                        _connectionControl.CMB_serialport.SelectedIndex = portIndex;
+                        MenuConnect_Click(null, null);
+                    }
+                    catch (Exception ex)
+                    {
+                        log.Error("Auto-connect failed: " + ex.Message);
+                    }
+                })
+            );
+        }
+
+        public void SetAutoConnectUSB(bool enabled)
+        {
+            _usbAutoConnect?.SetEnabled(enabled);
+        }
+
+        private bool IsOnInstallFirmwareScreen()
+        {
+            try
+            {
+                if (InvokeRequired)
+                    return (bool) Invoke(new Func<bool>(IsOnInstallFirmwareScreen));
+
+                if (MyView?.current?.Control is GCSViews.InitialSetup initialSetup)
+                {
+                    var page = initialSetup.backstageView?.SelectedPage;
+                    if (page != null && page.Text.IndexOf("Install Firmware", StringComparison.OrdinalIgnoreCase) >= 0)
+                        return true;
+                }
+            }
+            catch (ObjectDisposedException)
+            {
+                return false;
+            }
+            catch (InvalidOperationException)
+            {
+                return false;
+            }
+
+            return false;
         }
 
         private void BGLogMessagesMetaData(object nothing)
@@ -4052,7 +4360,7 @@ namespace MissionPlanner
 
             try
             {
-                MissionPlanner.Utilities.Update.CheckForUpdate();
+                MissionPlanner.Utilities.Update.CheckForUpdate(startup: true);
             }
             catch (Exception ex)
             {
@@ -4088,133 +4396,9 @@ namespace MissionPlanner
                 return false;
             }
 
-            if (keyData == Keys.F12)
-            {
-                MenuConnect_Click(null, null);
+            // the shortcuts are the [KeyboardShortcut] methods below
+            if (KeyboardShortcuts.Handle(this, ref msg, keyData))
                 return true;
-            }
-
-            if (keyData == Keys.F2)
-            {
-                MenuFlightData_Click(null, null);
-                return true;
-            }
-
-            if (keyData == Keys.F3)
-            {
-                MenuFlightPlanner_Click(null, null);
-                return true;
-            }
-
-            if (keyData == Keys.F4)
-            {
-                MenuTuning_Click(null, null);
-                return true;
-            }
-
-            if (keyData == Keys.F5)
-            {
-                comPort.getParamList();
-                MyView.ShowScreen(MyView.current.Name);
-                return true;
-            }
-
-            if (keyData == (Keys.Control | Keys.F)) // temp
-            {
-                Form frm = new temp();
-                ThemeManager.ApplyThemeTo(frm);
-                frm.Show();
-                return true;
-            }
-
-            /*if (keyData == (Keys.Control | Keys.S)) // screenshot
-            {
-                ScreenShot();
-                return true;
-            }*/
-            if (keyData == (Keys.Control | Keys.P))
-            {
-                new PluginUI().Show();
-                return true;
-            }
-
-            if (keyData == (Keys.Control | Keys.G)) // nmea out
-            {
-                Form frm = new SerialOutputNMEA();
-                ThemeManager.ApplyThemeTo(frm);
-                frm.Show();
-                return true;
-            }
-
-            if (keyData == (Keys.Control | Keys.X))
-            {
-                new GMAPCache().ShowUserControl();
-                return true;
-            }
-
-            if (keyData == (Keys.Control | Keys.L)) // limits
-            {
-                //new DigitalSkyUI().ShowUserControl();
-
-                new SpectrogramUI().Show();
-
-                return true;
-            }
-
-            if (keyData == (Keys.Control | Keys.W)) // test ac config
-            {
-                new PropagationSettings().Show();
-
-                return true;
-            }
-
-            if (keyData == (Keys.Control | Keys.Z))
-            {
-                //ScanHW.Scan(comPort);
-                new Camera().test(MainV2.comPort);
-                return true;
-            }
-
-            if (keyData == (Keys.Control | Keys.T)) // for override connect
-            {
-                try
-                {
-                    MainV2.comPort.Open(false);
-                }
-                catch (Exception ex)
-                {
-                    CustomMessageBox.Show(ex.ToString());
-                }
-
-                return true;
-            }
-
-            if (keyData == (Keys.Control | Keys.Y)) // for ryan beall and ollyw42
-            {
-                // write
-                try
-                {
-                    MainV2.comPort.doCommand(MainV2.comPort.sysidcurrent, (byte) MainV2.comPort.compidcurrent,
-                        MAVLink.MAV_CMD.PREFLIGHT_STORAGE, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
-                }
-                catch
-                {
-                    CustomMessageBox.Show("Invalid command");
-                    return true;
-                }
-
-                //read
-                ///////MainV2.comPort.doCommand(MAVLink09.MAV_CMD.PREFLIGHT_STORAGE, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
-                CustomMessageBox.Show("Done MAV_ACTION_STORAGE_WRITE");
-                return true;
-            }
-
-            if (keyData == (Keys.Control | Keys.J))
-            {
-                new DevopsUI().ShowUserControl();
-
-                return true;
-            }
 
             if (ProcessCmdKeyCallback != null)
             {
@@ -4227,6 +4411,146 @@ namespace MissionPlanner
         public delegate bool ProcessCmdKeyHandler(ref Message msg, Keys keyData);
 
         public event ProcessCmdKeyHandler ProcessCmdKeyCallback;
+
+        [KeyboardShortcut(Keys.F12, "Connect or disconnect")]
+        private void ShortcutConnect()
+        {
+            MenuConnect_Click(null, null);
+        }
+
+        [KeyboardShortcut(Keys.F2, "Open the FLY screen")]
+        private void ShortcutFly()
+        {
+            MenuFlightData_Click(null, null);
+        }
+
+        [KeyboardShortcut(Keys.F3, "Open the PLAN screen")]
+        private void ShortcutPlan()
+        {
+            MenuFlightPlanner_Click(null, null);
+        }
+
+        [KeyboardShortcut(Keys.F4, "Open the CONFIG screen")]
+        private void ShortcutConfig()
+        {
+            MenuTuning_Click(null, null);
+        }
+
+        [KeyboardShortcut(Keys.F5, "Download the parameters again and reload the screen")]
+        private void ShortcutRefreshParams()
+        {
+            comPort.getParamList();
+            MyView.ShowScreen(MyView.current.Name);
+        }
+
+        [KeyboardShortcut(Keys.Control | Keys.F, "Open the Tools window")]
+        private void ShortcutTools()
+        {
+            Form frm = new temp();
+            ThemeManager.ApplyThemeTo(frm);
+            frm.Show();
+        }
+
+        [KeyboardShortcut(Keys.Control | Keys.P, "Open the plugin manager")]
+        private void ShortcutPlugins()
+        {
+            new PluginUI().Show();
+        }
+
+        [KeyboardShortcut(Keys.Control | Keys.G, "Send the vehicle's position out as NMEA")]
+        private void ShortcutNmeaOut()
+        {
+            Form frm = new SerialOutputNMEA();
+            ThemeManager.ApplyThemeTo(frm);
+            frm.Show();
+        }
+
+        [KeyboardShortcut(Keys.Control | Keys.X, "Open the map cache")]
+        private void ShortcutMapCache()
+        {
+            new GMAPCache().ShowUserControl();
+        }
+
+        [KeyboardShortcut(Keys.Control | Keys.L, "Open the spectrogram")]
+        private void ShortcutSpectrogram()
+        {
+            //new DigitalSkyUI().ShowUserControl();
+
+            new SpectrogramUI().Show();
+        }
+
+        [KeyboardShortcut(Keys.Control | Keys.R, "Reboot the autopilot")]
+        private void ShortcutReboot()
+        {
+            if (comPort.BaseStream.IsOpen)
+            {
+                if (CustomMessageBox.Show("Are you sure you want to reboot the autopilot?", "Reboot",
+                        MessageBoxButtons.YesNo) == (int)DialogResult.Yes)
+                {
+                    try
+                    {
+                        comPort.doReboot(false, true);
+                    }
+                    catch
+                    {
+                        CustomMessageBox.Show(Strings.CommandFailed, Strings.ERROR);
+                    }
+                }
+            }
+        }
+
+        [KeyboardShortcut(Keys.Control | Keys.W, "Open the propagation settings")]
+        private void ShortcutPropagation()
+        {
+            new PropagationSettings().Show();
+        }
+
+        [KeyboardShortcut(Keys.Control | Keys.Z, "Ask the camera for its information and start its video stream")]
+        private void ShortcutCameraTest()
+        {
+            //ScanHW.Scan(comPort);
+            new Camera().test(MainV2.comPort);
+        }
+
+        [KeyboardShortcut(Keys.Control | Keys.T, "Open the connection without downloading the parameters")]
+        private void ShortcutOpenConnection()
+        {
+            try
+            {
+                MainV2.comPort.Open(false);
+            }
+            catch (Exception ex)
+            {
+                CustomMessageBox.Show(ex.ToString());
+            }
+        }
+
+        [KeyboardShortcut(Keys.Control | Keys.Y, "Have the autopilot save its parameters to storage")]
+        private void ShortcutWriteStorage()
+        {
+            // for ryan beall and ollyw42
+            // write
+            try
+            {
+                MainV2.comPort.doCommand(MainV2.comPort.sysidcurrent, (byte) MainV2.comPort.compidcurrent,
+                    MAVLink.MAV_CMD.PREFLIGHT_STORAGE, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+            }
+            catch
+            {
+                CustomMessageBox.Show("Invalid command");
+                return;
+            }
+
+            //read
+            ///////MainV2.comPort.doCommand(MAVLink09.MAV_CMD.PREFLIGHT_STORAGE, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+            CustomMessageBox.Show("Done MAV_ACTION_STORAGE_WRITE");
+        }
+
+        [KeyboardShortcut(Keys.Control | Keys.J, "Open the DevOps tools")]
+        private void ShortcutDevops()
+        {
+            new DevopsUI().ShowUserControl();
+        }
 
         public void changelanguage(CultureInfo ci)
         {
@@ -4495,6 +4819,10 @@ namespace MissionPlanner
 
         protected override void WndProc(ref Message m)
         {
+            // releasing Alt after an Alt shortcut would otherwise select the menu
+            if (KeyboardShortcuts.SuppressMenuKey(ref m))
+                return;
+
             switch (m.Msg)
             {
                 case WM_CREATE:
@@ -4640,11 +4968,36 @@ namespace MissionPlanner
             DBT_USERDEFINED = 0xFFFF,
         }
 
-        private void MainMenu_ItemClicked(object sender, ToolStripItemClickedEventArgs e)
+        // The tab highlight follows the shown screen rather than the clicked item, so switches made in code
+        // are shown, and Connect, the logo or a refused Setup password leave the current tab highlighted.
+        private void MyView_ScreenShown(string screen)
+        {
+            if (InvokeRequired)
+            {
+                BeginInvoke((Action)(() => MyView_ScreenShown(screen)));
+                return;
+            }
+
+            ToolStripItem tab;
+            switch (screen)
+            {
+                case "FlightData": tab = MenuFlightData; break;
+                case "FlightPlanner": tab = MenuFlightPlanner; break;
+                case "HWConfig": tab = MenuInitConfig; break;
+                case "SWConfig": tab = MenuConfigTune; break;
+                case "Simulation": tab = MenuSimulation; break;
+                case "Help": tab = MenuHelp; break;
+                default: return;
+            }
+
+            HighlightMenuItem(tab);
+        }
+
+        private void HighlightMenuItem(ToolStripItem selected)
         {
             foreach (ToolStripItem item in MainMenu.Items)
             {
-                if (e.ClickedItem == item)
+                if (selected == item)
                 {
                     item.BackColor = ThemeManager.ControlBGColor;
                 }
@@ -4696,11 +5049,11 @@ namespace MissionPlanner
         {
             try
             {
-                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("https://ardupilot.org/?utm_source=Menu&utm_campaign=MP") { UseShellExecute = true });
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("https://titandynamics.aero") { UseShellExecute = true });
             }
             catch
             {
-                CustomMessageBox.Show("Failed to open url https://ardupilot.org");
+                CustomMessageBox.Show("Failed to open url");
             }
         }
 
@@ -4839,5 +5192,6 @@ namespace MissionPlanner
                 }
             }
         }
+
     }
 }

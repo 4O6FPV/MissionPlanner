@@ -10,6 +10,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -17,10 +18,10 @@ using System.Threading.Tasks;
 using System.Timers;
 using System.Windows.Forms;
 using org.mariuszgromada.math.mxparser;
-using System.Runtime.CompilerServices;
 
 namespace MissionPlanner.GCSViews.ConfigurationView
 {
+    [KeyboardShortcutScope("Parameter pages", 3)]
     public partial class ConfigRawParams : MyUserControl, IActivate, IDeactivate
     {
         // from http://stackoverflow.com/questions/2512781/winforms-big-paragraph-tooltip/2512895#2512895
@@ -32,7 +33,6 @@ namespace MissionPlanner.GCSViews.ConfigurationView
         private static Hashtable tooltips = new Hashtable();
         // Changes made to the params between writing to the copter
         private readonly Hashtable _changes = new Hashtable();
-        private static List<GitHubContent.FileInfo> paramfiles;
         // ?
         internal static bool startup = true;
         internal static List<DataGridViewRow> rowlist = new List<DataGridViewRow>();
@@ -42,13 +42,85 @@ namespace MissionPlanner.GCSViews.ConfigurationView
 
         private NaturalStringComparer naturalsorter = new NaturalStringComparer();
 
+        // Allow override of initial tree collapsed state (used by MainV2 instances)
+        public bool? InitialTreeCollapsed { get; set; } = null;
+
+        // Track which params have already had their metadata cells populated.
+        // Static to match rowlist's lifetime — cleared when rowlist is rebuilt.
+        private static readonly HashSet<string> _metadataLoaded = new HashSet<string>(StringComparer.Ordinal);
+
+        // Debounce: collapses rapid scroll/sort/filter into one load pass.
+        private readonly System.Timers.Timer _metadataLoadTimer =
+            new System.Timers.Timer { Interval = 50, AutoReset = false };
+
+        // the link whose new parameter lists reload this page (subscribed on Activate)
+        private MAVLinkInterface _paramsPort;
+
         public ConfigRawParams()
         {
             InitializeComponent();
+            _metadataLoadTimer.Elapsed += MetadataLoadTimerOnElapsed;
+            Params.Sorted += (s, e) => ScheduleVisibleMetadataLoad();
+
+            // Reset (to defaults) is the one destructive button: apart from the others at the toolbar's right edge, and
+            // plain (Activate styles it). The toolbar keeps room for it, so its buttons wrap before they reach it.
+            var toolbar = tableLayoutPanel1;
+            var reset = BUT_reset_params;
+            toolbar.Controls.Remove(reset);
+            toolbar.Parent.Controls.Add(reset);
+            reset.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            reset.Location = new Point(toolbar.Right - toolbar.Padding.Right - reset.Margin.Right - reset.Width,
+                toolbar.Top + toolbar.Padding.Top + reset.Margin.Top);
+            toolbar.Padding = new Padding(toolbar.Padding.Left, toolbar.Padding.Top,
+                toolbar.Padding.Right + reset.Margin.Horizontal + reset.Width, toolbar.Padding.Bottom);
+            reset.BringToFront();
+
+            Disposed += (s, e) =>
+            {
+                if (_paramsPort != null)
+                    _paramsPort.ParamListChanged -= ParamsPort_ParamListChanged;
+            };
+        }
+
+        /// <summary>
+        /// A complete parameter list (after connecting, a refresh, a background load) reloads the page while it shows.
+        /// Pages already showing, such as the panel docked under the DATA map, otherwise keep the few params that had
+        /// arrived when they were first filled.
+        /// </summary>
+        private void ParamsPort_ParamListChanged(object sender, EventArgs e)
+        {
+            if (IsDisposed || !IsHandleCreated)
+                return;
+
+            BeginInvoke((Action)(() =>
+            {
+                if (!IsDisposed && Visible)
+                    ReloadFromParams();
+            }));
+        }
+
+        /// <summary>Rebuilds the table and tree from the vehicle's current parameter list.</summary>
+        private void ReloadFromParams()
+        {
+            startup = true;
+
+            processToScreen();
+
+            FilterTimerOnElapsed(null, null);
+
+            startup = false;
         }
 
         public void Activate()
         {
+            if (_paramsPort != MainV2.comPort)
+            {
+                if (_paramsPort != null)
+                    _paramsPort.ParamListChanged -= ParamsPort_ParamListChanged;
+                _paramsPort = MainV2.comPort;
+                _paramsPort.ParamListChanged += ParamsPort_ParamListChanged;
+            }
+
             if ((rowlist.Count == 0) || (!Settings.Instance.GetBoolean("SlowMachine", false))) startup = true;
             //If we connected to another vehicle the do a full refresh
             if (rowlist.Count != MainV2.comPort.MAV.param.Count()) startup = true;
@@ -61,9 +133,9 @@ namespace MissionPlanner.GCSViews.ConfigurationView
             BUT_commitToFlash.Visible = MainV2.DisplayConfiguration.displayParamCommitButton;
             BUT_refreshTable.Visible = Settings.Instance.GetBoolean("SlowMachine", false);
 
-            CMB_paramfiles.Enabled = false;
-            BUT_paramfileload.Enabled = false;
-            ThreadPool.QueueUserWorkItem(updatedefaultlist);
+            // Apply theming to ensure controls are themed when dynamically added
+            ThemeManager.ApplyThemeTo(this);
+            ThemeManager.ApplyPlainButtonTheme(BUT_reset_params);
 
             Params.Enabled = false;
 
@@ -82,18 +154,19 @@ namespace MissionPlanner.GCSViews.ConfigurationView
                 }
             }
             splitContainer1.SplitterDistance = Settings.Instance.GetInt32("rawparam_splitterdistance", 180);
-            splitContainer1.Panel1Collapsed = Settings.Instance.GetBoolean("rawparam_panel1collapsed", false);
-            but_collapse.Text = splitContainer1.Panel1Collapsed ? ">" : "<";
+            // Use InitialTreeCollapsed if set, otherwise use saved setting (default false)
+            splitContainer1.Panel1Collapsed = InitialTreeCollapsed ?? Settings.Instance.GetBoolean("rawparam_panel1collapsed", false);
+            but_collapse.Arrow = splitContainer1.Panel1Collapsed ? ButtonArrow.Right : ButtonArrow.Left;
 
             processToScreen();
 
             Params.Enabled = true;
 
-            Common.MessageShowAgain(Strings.RawParamWarning, Strings.RawParamWarningi);
-
             startup = false;
 
-            txt_search.Focus();
+            // Reset search box and filter when activating
+            txt_search.Text = "";
+            Params.Focus();
         }
 
         public void Deactivate()
@@ -115,13 +188,14 @@ namespace MissionPlanner.GCSViews.ConfigurationView
 
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
         {
-            if (keyData == (Keys.Control | Keys.S))
-            {
-                BUT_writePIDS_Click(null, null);
-                return true;
-            }
+            // the shortcuts are the [KeyboardShortcut] methods below
+            return KeyboardShortcuts.Handle(this, ref msg, keyData);
+        }
 
-            return false;
+        [KeyboardShortcut(Keys.Control | Keys.S, "Write the changed parameters")]
+        private void ShortcutWrite()
+        {
+            BUT_writePIDS_Click(null, null);
         }
 
         private void BUT_load_Click(object sender, EventArgs e)
@@ -217,7 +291,7 @@ namespace MissionPlanner.GCSViews.ConfigurationView
                 {
                     list += item + " ";
                 }
-                CustomMessageBox.Show("Missing " + missed + " params\n" + list, "No matching Params", MessageBoxButtons.OK);
+                Common.MessageShowAgain("No matching Params", "Missing " + missed + " params\n" + list);
             }
         }
 
@@ -265,51 +339,15 @@ namespace MissionPlanner.GCSViews.ConfigurationView
 
             int error = 0;
             bool reboot = false;
-            int maxdisplay = 20;
 
-            if (temp.Count > 0 && temp.Count <= maxdisplay)
+            // Disable button and show writing status
+            string originalText = BUT_writePIDS.Text;
+            BUT_writePIDS.Enabled = false;
+            BUT_writePIDS.Text = "Writing...";
+            BUT_writePIDS.Refresh();
+
+            try
             {
-                // List to track successfully saved parameters
-                List<string> savedParams = new List<string>();
-
-                foreach (string value in temp)
-                {
-                    if (MainV2.comPort.BaseStream == null || !MainV2.comPort.BaseStream.IsOpen)
-                    {
-                        CustomMessageBox.Show("You are not connected", Strings.ERROR);
-                        return;
-                    }
-
-                    // Get the previous value of the param to display in 'param change info'
-                    // (a better way would be to get the value somewhere from inside the code, insted of recieving it over mavlink)
-                    string previousValue = MainV2.comPort.MAV.param[value].ToString();
-                    // new value of param
-                    double newValue = (double)_changes[value];
-
-                    // Add the parameter, previous and new values to the list for 'param change info'
-                    // remember, the 'value' here is key of param, while prev and new are actual values of param
-                    savedParams.Add($"{value}: {previousValue} -> {newValue}");
-                }
-
-                // Join the saved parameters list to a string
-                string savedParamsMessage = string.Join(Environment.NewLine, savedParams);
-
-                // Ask the user for confirmation showing detailed changes
-                if (CustomMessageBox.Show($"You are about to change {savedParams.Count} parameters. Please review the changes below:\n\n{savedParamsMessage}\n\nDo you want to proceed?", "Confirm Parameter Changes",
-        CustomMessageBox.MessageBoxButtons.YesNo, CustomMessageBox.MessageBoxIcon.Information) !=
-    CustomMessageBox.DialogResult.Yes)
-                    return;
-            }
-            else if (temp.Count > maxdisplay)
-            {
-                // Ask the user for confirmation without listing individual changes
-                if (CustomMessageBox.Show($"You are about to change {temp.Count} parameters. Are you sure you want to proceed?", "Confirm Parameter Changes",
-            CustomMessageBox.MessageBoxButtons.YesNo, CustomMessageBox.MessageBoxIcon.Information) !=
-        CustomMessageBox.DialogResult.Yes)
-                    return;
-            }
-
-
             foreach (string value in temp)
             {
                 try
@@ -363,13 +401,6 @@ namespace MissionPlanner.GCSViews.ConfigurationView
                 }
             }
 
-            if (error > 0)
-                CustomMessageBox.Show("Not all parameters successfully saved.", "Saved");
-            else if (temp.Count>0)
-                CustomMessageBox.Show($"{temp.Count} parameters successfully saved.", "Saved");
-            else
-                CustomMessageBox.Show("No parameters were changed.", "No changes");
-
             //Check if reboot is required
             if (reboot)
             {
@@ -390,6 +421,13 @@ namespace MissionPlanner.GCSViews.ConfigurationView
                     //Click on refresh button
                     BUT_rerequestparams_Click(BUT_rerequestparams, null);
                 }
+            }
+            }
+            finally
+            {
+                // Restore button state
+                BUT_writePIDS.Text = originalText;
+                BUT_writePIDS.Enabled = MainV2.comPort.BaseStream.IsOpen;
             }
         }
 
@@ -430,6 +468,7 @@ namespace MissionPlanner.GCSViews.ConfigurationView
 
                 try
                 {
+                    // raises ParamListChanged when done, which reloads this page (ParamsPort_ParamListChanged)
                     MainV2.comPort.getParamList();
                 }
                 catch (Exception ex)
@@ -440,14 +479,6 @@ namespace MissionPlanner.GCSViews.ConfigurationView
 
 
                 ((Control)sender).Enabled = true;
-
-                startup = true;
-
-                processToScreen();
-
-                FilterTimerOnElapsed(null, null);
-
-                startup = false;
             }
         }
 
@@ -578,77 +609,39 @@ namespace MissionPlanner.GCSViews.ConfigurationView
                     list.Add(item);
 
                 rowlist.Clear();
+                _metadataLoaded.Clear();
 
                 bool has_defaults = false;
+                var fav_params = Settings.Instance.GetList("fav_params");
 
-                Parallel.ForEach(list, value =>
+                // Create rows with minimal data first (fast)
+                foreach (var value in list)
                 {
-                    if (value == null || value == "")
-                        return;
+                    if (string.IsNullOrEmpty(value))
+                        continue;
+
+                    // Skip if parameter doesn't exist in the param dictionary
+                    if (MainV2.comPort?.MAV?.param == null || !MainV2.comPort.MAV.param.ContainsKey(value))
+                        continue;
 
                     var row = new DataGridViewRow() { Height = 36 };
-                    lock (rowlist)
-                        rowlist.Add(row);
                     row.CreateCells(Params);
                     row.Cells[Command.Index].Value = value;
                     row.Cells[Value.Index].Value = MainV2.comPort.MAV.param[value].ToString();
-                    var fav_params = Settings.Instance.GetList("fav_params");
                     row.Cells[Fav.Index].Value = fav_params.Contains(value);
 
-                    if (MainV2.comPort.MAV.param[value].default_value.HasValue) {
+                    if (MainV2.comPort.MAV.param[value].default_value.HasValue)
+                    {
                         has_defaults = true;
                         row.Cells[Default_value.Index].Value = MainV2.comPort.MAV.param[value].default_value_to_string();
-                    } else {
+                    }
+                    else
+                    {
                         row.Cells[Default_value.Index].Value = "NaN";
                     }
-                    try
-                    {
-                        var metaDataDescription = ParameterMetaDataRepository.GetParameterMetaData(value,
-                            ParameterMetaDataConstants.Description, MainV2.comPort.MAV.cs.firmware.ToString());
-                        if (!string.IsNullOrEmpty(metaDataDescription))
-                        {
-                            row.Cells[Command.Index].ToolTipText = AddNewLinesForTooltip(metaDataDescription);
-                            row.Cells[Value.Index].ToolTipText = AddNewLinesForTooltip(metaDataDescription);
 
-                            var range = ParameterMetaDataRepository.GetParameterMetaData(value,
-                                ParameterMetaDataConstants.Range, MainV2.comPort.MAV.cs.firmware.ToString());
-                            var options = ParameterMetaDataRepository.GetParameterMetaData(value,
-                                ParameterMetaDataConstants.Values, MainV2.comPort.MAV.cs.firmware.ToString());
-                            var units = ParameterMetaDataRepository.GetParameterMetaData(value,
-                                ParameterMetaDataConstants.Units, MainV2.comPort.MAV.cs.firmware.ToString());
-
-                            row.Cells[Units.Index].Value = units;
-                            row.Cells[Options.Index].Value = (range + "\n" + options.Replace(",", "\n")).Trim();
-                            if (options.Length > 0) row.Cells[Options.Index].ToolTipText = options.Replace(',', '\n');
-                            int N = options.Count(c => c.Equals(','));
-                            if (N > 50)
-                            {
-                                int columns = (N - 1) / 50 + 1;
-                                StringBuilder ans = new StringBuilder();
-                                var opts = options.Split(',');
-                                int i = 0;
-                                while(true)
-                                {
-                                    for(int j=0; j<columns; j++)
-                                    {
-                                        ans.Append(opts[i] + ", ");
-                                        i++;
-                                        if (i >= N) break;
-                                    }
-                                    if (i >= N) break;
-                                    ans.Append("\n");
-                                }
-                                row.Cells[Options.Index].ToolTipText = ans.ToInvariantString();
-                            }
-                            row.Cells[Desc.Index].Value = metaDataDescription;
-                            row.Cells[Desc.Index].ToolTipText = AddNewLinesForTooltip(metaDataDescription);
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        log.Error(ex);
-                    }
-                });
+                    rowlist.Add(row);
+                }
 
                 Default_value.Visible = has_defaults;
                 chk_none_default.Visible = has_defaults;
@@ -665,6 +658,10 @@ namespace MissionPlanner.GCSViews.ConfigurationView
 
             log.Info("about to add all");
 
+            // Set up autocomplete for search box with parameter names
+            txt_search.SetAutoCompleteSource(list);
+
+            Params.SuspendLayout();
             Params.Visible = false;
 
             Params.Rows.AddRange(rowlist.ToArray());
@@ -676,13 +673,141 @@ namespace MissionPlanner.GCSViews.ConfigurationView
             Params.Sort(Params.Columns[Command.Index], ListSortDirection.Ascending);
 
             Params.Visible = true;
+            Params.ResumeLayout();
 
             if (splitContainer1.Panel1Collapsed == false)
             {
                 BuildTree();
             }
 
+            ScheduleVisibleMetadataLoad();
+
             log.Info("Done");
+        }
+
+        // Debounced kick: collapses rapid scroll/sort/filter into one pass.
+        private void ScheduleVisibleMetadataLoad()
+        {
+            try
+            {
+                _metadataLoadTimer.Stop();
+                _metadataLoadTimer.Start();
+            }
+            catch { }
+        }
+
+        private void MetadataLoadTimerOnElapsed(object sender, ElapsedEventArgs e)
+        {
+            try
+            {
+                if (Params == null || Params.IsDisposed || !Params.IsHandleCreated)
+                    return;
+                Params.BeginInvoke((Action)LoadVisibleMetadataNow);
+            }
+            catch { }
+        }
+
+        // Runs on UI thread. Picks visible rows (+ buffer) whose metadata hasn't been
+        // loaded, marks them loaded, and hands off the actual XML lookup + cell update
+        // to a background task.
+        private void LoadVisibleMetadataNow()
+        {
+            if (Params == null || Params.IsDisposed || Params.Rows.Count == 0)
+                return;
+
+            string firmware;
+            try { firmware = MainV2.comPort.MAV.cs.firmware.ToString(); }
+            catch { return; }
+
+            int firstVisible = Params.FirstDisplayedScrollingRowIndex;
+            if (firstVisible < 0) firstVisible = 0;
+            int displayedCount = Math.Max(1, Params.DisplayedRowCount(true));
+            const int buffer = 30;
+            int total = Params.Rows.Count;
+            int start = Math.Max(0, firstVisible - buffer);
+            int end = Math.Min(total, firstVisible + displayedCount + buffer);
+
+            var rowsToLoad = new List<KeyValuePair<DataGridViewRow, string>>();
+            for (int i = start; i < end; i++)
+            {
+                var row = Params.Rows[i];
+                if (!row.Visible) continue;
+                var name = row.Cells[Command.Index].Value?.ToString();
+                if (string.IsNullOrEmpty(name)) continue;
+                if (_metadataLoaded.Contains(name)) continue;
+                _metadataLoaded.Add(name);
+                rowsToLoad.Add(new KeyValuePair<DataGridViewRow, string>(row, name));
+            }
+
+            if (rowsToLoad.Count == 0) return;
+
+            Task.Run(() => LoadMetadataAndUpdateCells(rowsToLoad, firmware));
+        }
+
+        private void LoadMetadataAndUpdateCells(
+            List<KeyValuePair<DataGridViewRow, string>> rowsToLoad, string firmware)
+        {
+            // Build the cell-update closures off the UI thread, then apply in one batch.
+            var updates = new List<Action>(rowsToLoad.Count);
+            foreach (var kvp in rowsToLoad)
+            {
+                var row = kvp.Key;
+                var name = kvp.Value;
+                try
+                {
+                    var desc = ParameterMetaDataRepository.GetParameterMetaData(name,
+                        ParameterMetaDataConstants.Description, firmware);
+                    if (string.IsNullOrEmpty(desc)) continue;
+                    var range = ParameterMetaDataRepository.GetParameterMetaData(name,
+                        ParameterMetaDataConstants.Range, firmware);
+                    var options = ParameterMetaDataRepository.GetParameterMetaData(name,
+                        ParameterMetaDataConstants.Values, firmware);
+                    var units = ParameterMetaDataRepository.GetParameterMetaData(name,
+                        ParameterMetaDataConstants.Units, firmware);
+
+                    var capturedRow = row;
+                    var capturedDesc = desc;
+                    var capturedRange = range;
+                    var capturedOptions = options;
+                    var capturedUnits = units;
+                    updates.Add(() =>
+                    {
+                        try
+                        {
+                            if (capturedRow.Index < 0) return;
+                            var tip = AddNewLinesForTooltip(capturedDesc);
+                            capturedRow.Cells[Command.Index].ToolTipText = tip;
+                            capturedRow.Cells[Value.Index].ToolTipText = tip;
+                            capturedRow.Cells[Units.Index].Value = capturedUnits;
+                            capturedRow.Cells[Options.Index].Value =
+                                (capturedRange + "\n" + capturedOptions.Replace(",", "\n")).Trim();
+                            if (capturedOptions.Length > 0)
+                                capturedRow.Cells[Options.Index].ToolTipText = capturedOptions.Replace(',', '\n');
+                            capturedRow.Cells[Desc.Index].Value = capturedDesc;
+                            capturedRow.Cells[Desc.Index].ToolTipText = tip;
+                        }
+                        catch { }
+                    });
+                }
+                catch (Exception ex)
+                {
+                    log.Error(ex);
+                }
+            }
+
+            if (updates.Count == 0) return;
+
+            try
+            {
+                if (Params.IsHandleCreated && !Params.IsDisposed)
+                {
+                    Params.BeginInvoke((Action)(() =>
+                    {
+                        foreach (var u in updates) u();
+                    }));
+                }
+            }
+            catch { }
         }
 
         private void BuildTree()
@@ -857,35 +982,6 @@ namespace MissionPlanner.GCSViews.ConfigurationView
                 args.SortResult = fav1.CompareTo(fav2) * (Params.SortOrder == SortOrder.Ascending ? -1 : 1);
         }
 
-        private void updatedefaultlist(object crap)
-        {
-            try
-            {
-                if (paramfiles == null)
-                {
-                    string subdir = "";
-                    if (MainV2.comPort.MAV.param.ContainsKey("Q_ENABLE") &&
-                        MainV2.comPort.MAV.param["Q_ENABLE"].Value >= 1.0)
-                    {
-                        subdir = "QuadPlanes/";
-                    }
-                    paramfiles = GitHubContent.GetDirContent("ardupilot", "ardupilot", "/Tools/Frame_params/" + subdir, ".param");
-                }
-
-                BeginInvoke((Action)delegate
-               {
-                   CMB_paramfiles.DataSource = paramfiles.ToArray();
-                   CMB_paramfiles.DisplayMember = "name";
-                   CMB_paramfiles.Enabled = true;
-                   BUT_paramfileload.Enabled = true;
-               });
-            }
-            catch (Exception ex)
-            {
-                log.Error(ex);
-            }
-        }
-
         void filterList(string searchfor)
         {
             DateTime start = DateTime.Now;
@@ -943,44 +1039,10 @@ namespace MissionPlanner.GCSViews.ConfigurationView
             log.InfoFormat("Filter: {0}ms", (DateTime.Now - start).TotalMilliseconds);
         }
 
-        private void BUT_paramfileload_Click(object sender, EventArgs e)
-        {
-            var filepath = Settings.GetUserDataDirectory() + CMB_paramfiles.Text;
-
-            try
-            {
-                var data = GitHubContent.GetFileContent("ArduPilot", "ardupilot",
-                    ((GitHubContent.FileInfo)CMB_paramfiles.SelectedValue).path);
-
-                File.WriteAllBytes(filepath, data);
-
-                var param2 = ParamFile.loadParamFile(filepath);
-
-                Form paramCompareForm = new ParamCompare(Params, MainV2.comPort.MAV.param, param2);
-
-                ThemeManager.ApplyThemeTo(paramCompareForm);
-                if (paramCompareForm.ShowDialog() == DialogResult.OK)
-                {
-                    CustomMessageBox.Show("Loaded parameters, please make sure you write them!", "Loaded");
-                }
-
-                // no activate the user needs to click write.
-                //this.Activate();
-            }
-            catch (Exception ex)
-            {
-                CustomMessageBox.Show("Failed to load file.\n" + ex);
-            }
-        }
-
-        private void CMB_paramfiles_SelectedIndexChanged(object sender, EventArgs e)
-        {
-        }
-
         private void BUT_reset_params_Click(object sender, EventArgs e)
         {
             if (
-                CustomMessageBox.Show("Reset all parameters to default\nAre you sure!!", "Reset",
+                CustomMessageBox.Show("This will reset all params to their default value\nAre you sure?", "Reset",
                     MessageBoxButtons.YesNo) == (int)DialogResult.Yes)
             {
                 try
@@ -1021,6 +1083,7 @@ namespace MissionPlanner.GCSViews.ConfigurationView
            {
                filterList(txt_search.Text);
                optionsControlUpateBounds();
+               ScheduleVisibleMetadataLoad();
            });
         }
 
@@ -1135,16 +1198,31 @@ namespace MissionPlanner.GCSViews.ConfigurationView
         {
             if (splitContainer1.Panel1Collapsed)
             {
-                but_collapse.Text = "<";
+                but_collapse.Arrow = ButtonArrow.Left;
                 splitContainer1.Panel1Collapsed = false;
                 BuildTree();
             }
             else
             {
-                but_collapse.Text = ">";
+                but_collapse.Arrow = ButtonArrow.Right;
                 splitContainer1.Panel1Collapsed = true;
                 filterPrefix = "";
                 FilterTimerOnElapsed(null, null);
+            }
+        }
+
+        private void BUT_reboot_Click(object sender, EventArgs e)
+        {
+            if (CustomMessageBox.Show("Are you sure you want to reboot the autopilot?", "Reboot", MessageBoxButtons.YesNo) == (int)DialogResult.Yes)
+            {
+                try
+                {
+                    MainV2.comPort.doReboot(false, true);
+                }
+                catch
+                {
+                    CustomMessageBox.Show(Strings.CommandFailed, Strings.ERROR);
+                }
             }
         }
 
@@ -1340,6 +1418,7 @@ namespace MissionPlanner.GCSViews.ConfigurationView
         private void Params_Scroll(object sender, ScrollEventArgs e)
         {
             optionsControlUpateBounds();
+            ScheduleVisibleMetadataLoad();
         }
 
         private void Params_RowHeightChanged(object sender, DataGridViewRowEventArgs e)

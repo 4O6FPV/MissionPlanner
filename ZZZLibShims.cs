@@ -516,10 +516,25 @@ public class OpenGLtest: UserControl
     public List<Locationwp> WPs { get; set; }
 }
 
-public class OpenGLtest2: OpenGLtest
+public class Map3D: OpenGLtest
 {
-    public static OpenGLtest2 instance;
+    public static Map3D instance;
 
+    public class VehicleFeed
+    {
+        public VehicleFeed(MAVState vehicle, PointLatLngAlt position, MissionPlanner.Utilities.Vector3 attitude,
+            MissionPlanner.Utilities.Vector3 velocity)
+        {
+        }
+    }
+
+    public void SetVehicles(List<VehicleFeed> feeds)
+    {
+    }
+
+    public void ToggleFpvMode()
+    {
+    }
 }
 
 

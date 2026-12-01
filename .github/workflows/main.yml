@@ -1,13 +1,31 @@
 name: DotNet Build
-on: [push, workflow_dispatch, pull_request]
+on:
+  push:
+    branches:
+      - development
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# One run per branch at a time, so each release's notes start where the previous release's ended
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build:
     name: Build Release
     runs-on: windows-latest
+    env:
+      IS_DEV: ${{ github.ref == 'refs/heads/development' }}
+      IS_MASTER: ${{ github.ref == 'refs/heads/master' }}
+      MSI_NAME: TitanPlanner-Installer.msi
+      ZIP_NAME: TitanPlanner.zip
 
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@v4
         with:
           submodules: true
           fetch-depth: 10
@@ -57,38 +75,101 @@ jobs:
         shell: pwsh
         run: |
           cd bin\Release\net461
-          gci plugins | ForEach-Object {                 if (Test-Path $_.Name -PathType Leaf)                {                    Write-Host "Remove" $_.FullName   ;                 Remove-Item $_.FullName                            } else {                    Write-Host $_.Name                }            }
-
+          gci plugins | ForEach-Object { if (Test-Path $_.Name -PathType Leaf) { Write-Host "Remove" $_.FullName ; Remove-Item $_.FullName } else { Write-Host $_.Name } }
           copy version.txt ..\..\..\
-          7z a -tzip ..\..\..\MissionPlannerBeta.zip *
+          7z a -tzip ..\..\..\${{ env.ZIP_NAME }} *
           cd ..
           .\md5sum.exe net461 > ..\..\checksums.txt
-          
+
+      - name: Create MSI
+        shell: pwsh
+        run: |
+          cd Msi
+          if (Test-Path installer.wxs) { Remove-Item installer.wxs }
+          & ".\net472\wix.exe" "..\bin\Release\net461"
+          & "$env:WIX\bin\candle.exe" installer.wxs -ext WiXNetFxExtension -ext WixDifxAppExtension -ext WixUIExtension.dll -ext WixUtilExtension -ext WixIisExtension
+          & "$env:WIX\bin\light.exe" installer.wixobj "$env:WIX\bin\difxapp_x86.wixlib" -sval -o ${{ env.MSI_NAME }} -ext WiXNetFxExtension -ext WixDifxAppExtension -ext WixUIExtension.dll -ext WixUtilExtension -ext WixIisExtension
+          Move-Item ${{ env.MSI_NAME }} ..\${{ env.MSI_NAME }}
+
       - uses: actions/upload-artifact@v4
         with:
           name: MissionPlannerBeta
           path: bin\Release\net461
-          
-      - uses: "marvinpinto/action-automatic-releases@v1.2.1"
-        if: ${{ github.ref == 'refs/tags/beta' }}
-        with:
-          repo_token: "${{ secrets.GITHUB_TOKEN }}"
-          automatic_release_tag: "betarelease"
-          prerelease: true
-          title: "Beta Build"
-          files: |
-            MissionPlannerBeta.zip
-            checksums.txt
-            version.txt
-            ChangeLog.txt
 
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MSI
+          path: ${{ env.MSI_NAME }}
+
+      - name: Get version from version.txt
+        id: version
+        shell: pwsh
+        run: |
+          $version = Get-Content "version.txt" -Raw
+          $version = $version.Trim()
+          echo "VERSION=$version" >> $env:GITHUB_OUTPUT
+          echo "Found version: $version"
+
+      - name: Release notes
+        if: ${{ env.IS_DEV == 'true' || env.IS_MASTER == 'true' }}
+        shell: bash
+        env:
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ steps.version.outputs.VERSION }}
+        run: |
+          # The build checkout is shallow and tagless. The notes need the full commit graph, the tags
+          # and upstream's history, so they read a separate commits-only (treeless) clone; converting
+          # the shallow checkout with `fetch --unshallow --filter=tree:0` crashes git's pack-objects.
+          git clone -q --bare --filter=tree:0 "$GITHUB_SERVER_URL/$GH_REPO.git" "$RUNNER_TEMP/history.git"
+          export GIT_DIR="$RUNNER_TEMP/history.git"
+          git update-ref --no-deref HEAD "$GITHUB_SHA"
+          git remote add upstream https://github.com/ArduPilot/MissionPlanner.git
+          git config remote.upstream.promisor true
+          git config remote.upstream.partialclonefilter tree:0
+          git fetch -q --no-tags --filter=tree:0 upstream master
+          mkdir notes
+          if [ "$IS_DEV" = true ]; then
+            channel=development
+            export RELEASE_TITLE="TitanPlanner $VERSION (development build)"
+          else
+            channel=master
+            export RELEASE_TITLE="TitanPlanner $VERSION"
+          fi
+          bash .github/scripts/release-notes.sh "$channel" notes/release-notes.md notes/ChangeLog.txt
+          cat notes/release-notes.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish development build
+        if: ${{ env.IS_DEV == 'true' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          # Replace the rolling release, and its tag so the new one is created on this commit
+          gh release delete development-build --yes --cleanup-tag || true
+          gh api -X DELETE "repos/$GH_REPO/git/refs/tags/development-build" > /dev/null 2>&1 || true
+          gh release create development-build --target "$GITHUB_SHA" --prerelease --title "Development Build" \
+            --notes-file notes/release-notes.md \
+            "$ZIP_NAME" "$MSI_NAME" checksums.txt version.txt notes/ChangeLog.txt
+
+      - name: Publish release
+        if: ${{ env.IS_MASTER == 'true' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ steps.version.outputs.VERSION }}
+        run: |
+          gh release create "TitanPlanner-$VERSION" --target "$GITHUB_SHA" --latest --title "TitanPlanner $VERSION" \
+            --notes-file notes/release-notes.md \
+            "$ZIP_NAME" "$MSI_NAME" checksums.txt version.txt notes/ChangeLog.txt
 
   buildDebug:
     name: Build Debug
     runs-on: windows-latest
 
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@v4
         with:
           submodules: true
           fetch-depth: 10
@@ -112,4 +193,4 @@ jobs:
         shell: pwsh
         run: |
           cd bin\Debug\net461
-          gci plugins | ForEach-Object {                 if (Test-Path $_.Name -PathType Leaf)                {                    Write-Host "Remove" $_.FullName   ;                 Remove-Item $_.FullName                            } else {                    Write-Host $_.Name                }            }
+          gci plugins | ForEach-Object { if (Test-Path $_.Name -PathType Leaf) { Write-Host "Remove" $_.FullName ; Remove-Item $_.FullName } else { Write-Host $_.Name } }

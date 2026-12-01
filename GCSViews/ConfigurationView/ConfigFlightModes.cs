@@ -2,7 +2,9 @@
 using MissionPlanner.Controls;
 using MissionPlanner.Utilities;
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
+using System.Linq;
 using System.Windows.Forms;
 
 namespace MissionPlanner.GCSViews.ConfigurationView
@@ -22,12 +24,53 @@ namespace MissionPlanner.GCSViews.ConfigurationView
         }
 
         private readonly Timer _timer = new Timer();
+        private bool _modeChannelInitializing;
+        // set while Activate fills the controls from the params, so only user changes are written
+        private bool _loading;
+        private TableLayoutPanel _userParamsPanel;
+        private GroupBox _rcOptionsGroup;
+
+        // User-defined parameters section
+        public string[] UserParamOptions { get; set; } = new string[]
+        {
+            "RC5_OPTION",
+            "RC6_OPTION",
+            "RC7_OPTION",
+            "RC8_OPTION",
+            "RC9_OPTION",
+            "RC10_OPTION",
+            "RC11_OPTION",
+            "RC12_OPTION"
+        };
 
         public ConfigFlightModes()
         {
             try
             {
                 InitializeComponent();
+
+                BuildLayout();
+
+                CB_simple1.CheckedChanged += simple_CheckedChanged;
+                CB_simple2.CheckedChanged += simple_CheckedChanged;
+                CB_simple3.CheckedChanged += simple_CheckedChanged;
+                CB_simple4.CheckedChanged += simple_CheckedChanged;
+                CB_simple5.CheckedChanged += simple_CheckedChanged;
+                CB_simple6.CheckedChanged += simple_CheckedChanged;
+                chk_ss1.CheckedChanged += simple_CheckedChanged;
+                chk_ss2.CheckedChanged += simple_CheckedChanged;
+                chk_ss3.CheckedChanged += simple_CheckedChanged;
+                chk_ss4.CheckedChanged += simple_CheckedChanged;
+                chk_ss5.CheckedChanged += simple_CheckedChanged;
+                chk_ss6.CheckedChanged += simple_CheckedChanged;
+
+                // these write as soon as they change, so scrolling the page over one must not change it
+                foreach (var cmb in new[] { CMB_fmode1, CMB_fmode2, CMB_fmode3, CMB_fmode4, CMB_fmode5, CMB_fmode6, CMB_modeChannel })
+                    cmb.MouseWheel += IgnoreWheelUnlessOpen;
+
+                // Load user-defined params from settings
+                if (Settings.Instance.ContainsKey("FlightModeUserParams"))
+                    UserParamOptions = Settings.Instance["FlightModeUserParams"].Split(',');
             }
             catch (Exception ex)
             {
@@ -35,8 +78,87 @@ namespace MissionPlanner.GCSViews.ConfigurationView
             }
         }
 
+        /// <summary>
+        /// Puts the flight mode table and the RC options in their own boxes, side by side when the page is
+        /// wide enough and stacked when it is not.
+        /// </summary>
+        private void BuildLayout()
+        {
+            SuspendLayout();
+
+            // the mode channel row also shows the channel's live PWM
+            LBL_flightmodepwm.AutoSize = true;
+            LBL_flightmodepwm.Anchor = AnchorStyles.Left;
+            tableLayoutPanel1.Controls.Add(LBL_flightmodepwm, 2, 0);
+            tableLayoutPanel1.SetColumnSpan(LBL_flightmodepwm, 3);
+
+            // Columns fit what they hold, so the PWM ranges sit beside the modes when the Copter-only
+            // simple columns are hidden. The mode dropdowns fill their cell and have no width of their own.
+            tableLayoutPanel1.ColumnStyles.Clear();
+            tableLayoutPanel1.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            tableLayoutPanel1.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 140));
+            tableLayoutPanel1.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            tableLayoutPanel1.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            tableLayoutPanel1.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+
+            // the last row holds only the (wrapping) simple mode link
+            tableLayoutPanel1.RowStyles.Clear();
+            for (var row = 0; row < tableLayoutPanel1.RowCount; row++)
+                tableLayoutPanel1.RowStyles.Add(row < tableLayoutPanel1.RowCount - 1
+                    ? new RowStyle(SizeType.Absolute, 28)
+                    : new RowStyle(SizeType.AutoSize));
+            tableLayoutPanel1.SetColumnSpan(linkLabel1_ss, 2);
+
+            tableLayoutPanel1.AutoSize = true;
+            tableLayoutPanel1.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            tableLayoutPanel1.Dock = DockStyle.Fill;
+            tableLayoutPanel1.Margin = new Padding(0);
+
+            var flightModesGroup = CreateGroupBox("Flight Modes");
+            Controls.Remove(tableLayoutPanel1);
+            flightModesGroup.Controls.Add(tableLayoutPanel1);
+
+            // filled by LoadUserParams on Activate
+            _rcOptionsGroup = CreateGroupBox("RC Options");
+
+            var layoutRoot = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                AutoScroll = true,
+                FlowDirection = FlowDirection.LeftToRight,
+                WrapContents = true,
+                Padding = new Padding(10),
+                Margin = new Padding(0)
+            };
+            layoutRoot.Controls.Add(flightModesGroup);
+            layoutRoot.Controls.Add(_rcOptionsGroup);
+            Controls.Add(layoutRoot);
+
+            ResumeLayout(true);
+        }
+
+        private static void IgnoreWheelUnlessOpen(object sender, MouseEventArgs e)
+        {
+            if (!((ComboBox)sender).DroppedDown && e is HandledMouseEventArgs handled)
+                handled.Handled = true;
+        }
+
+        private static GroupBox CreateGroupBox(string title)
+        {
+            return new GroupBox
+            {
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                Padding = new Padding(10),
+                Text = title,
+                Margin = new Padding(5)
+            };
+        }
+
         public void Activate()
         {
+            _loading = true;
+
             if (MainV2.comPort.MAV.cs.firmware == Firmwares.ArduPlane ||
                 MainV2.comPort.MAV.cs.firmware == Firmwares.Ateryx) // APM
             {
@@ -224,27 +346,21 @@ namespace MissionPlanner.GCSViews.ConfigurationView
                 }
             }
 
+            _loading = false;
+
             _timer.Tick += timer_Tick;
 
             _timer.Enabled = true;
             _timer.Interval = 100;
             _timer.Start();
+
+            SetupModeChannelSelector();
+            LoadUserParams();
         }
 
         public void Deactivate()
         {
             _timer.Stop();
-        }
-
-        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
-        {
-            if (keyData == (Keys.Control | Keys.S))
-            {
-                BUT_SaveModes_Click(null, null);
-                return true;
-            }
-
-            return false;
         }
 
         private void timer_Tick(object sender, EventArgs e)
@@ -316,14 +432,7 @@ namespace MissionPlanner.GCSViews.ConfigurationView
                         break;
                 }
 
-                if (MainV2.comPort.MAV.param.ContainsKey("FLTMODE_CH"))
-                {
-                    LBL_flightmodepwm.Text = MainV2.comPort.MAV.param["FLTMODE_CH"] + ": " + pwm;
-                }
-                else
-                {
-                    LBL_flightmodepwm.Text = MainV2.comPort.MAV.param["MODE_CH"] + ": " + pwm;
-                }
+                LBL_flightmodepwm.Text = "PWM: " + pwm;
             }
 
             Control[] fmodelist = { CMB_fmode1, CMB_fmode2, CMB_fmode3, CMB_fmode4, CMB_fmode5, CMB_fmode6 };
@@ -351,66 +460,55 @@ namespace MissionPlanner.GCSViews.ConfigurationView
             return 0;
         }
 
-        private void BUT_SaveModes_Click(object sender, EventArgs e)
+        // The mode params by firmware: FLTMODEn, MODEn on Rover, COM_FLTMODEn on PX4. A dropdown writes its
+        // param as soon as the user picks a mode, like the RC Options rows.
+        private void WriteFlightMode(ComboBox cmb)
         {
-            try
+            if (_loading || cmb.SelectedValue == null)
+                return;
+
+            int value;
+            if (!int.TryParse(cmb.SelectedValue.ToString(), out value))
+                return;
+
+            var number = cmb.Name.Substring(cmb.Name.Length - 1);
+            foreach (var prefix in new[] { "FLTMODE", "MODE", "COM_FLTMODE" })
             {
-                if (MainV2.comPort.MAV.param.ContainsKey("FLTMODE1"))
+                var param = prefix + number;
+                if (MainV2.comPort.MAV.param.ContainsKey(param))
                 {
-                    MainV2.comPort.setParam(MainV2.comPort.sysidcurrent, (byte)MainV2.comPort.compidcurrent, "FLTMODE1", int.Parse(CMB_fmode1.SelectedValue.ToString()));
-                    MainV2.comPort.setParam(MainV2.comPort.sysidcurrent, (byte)MainV2.comPort.compidcurrent, "FLTMODE2", int.Parse(CMB_fmode2.SelectedValue.ToString()));
-                    MainV2.comPort.setParam(MainV2.comPort.sysidcurrent, (byte)MainV2.comPort.compidcurrent, "FLTMODE3", int.Parse(CMB_fmode3.SelectedValue.ToString()));
-                    MainV2.comPort.setParam(MainV2.comPort.sysidcurrent, (byte)MainV2.comPort.compidcurrent, "FLTMODE4", int.Parse(CMB_fmode4.SelectedValue.ToString()));
-                    MainV2.comPort.setParam(MainV2.comPort.sysidcurrent, (byte)MainV2.comPort.compidcurrent, "FLTMODE5", int.Parse(CMB_fmode5.SelectedValue.ToString()));
-                    MainV2.comPort.setParam(MainV2.comPort.sysidcurrent, (byte)MainV2.comPort.compidcurrent, "FLTMODE6", int.Parse(CMB_fmode6.SelectedValue.ToString()));
-                }
-                else if (MainV2.comPort.MAV.param.ContainsKey("MODE1"))
-                {
-                    MainV2.comPort.setParam(MainV2.comPort.sysidcurrent, (byte)MainV2.comPort.compidcurrent, "MODE1", int.Parse(CMB_fmode1.SelectedValue.ToString()));
-                    MainV2.comPort.setParam(MainV2.comPort.sysidcurrent, (byte)MainV2.comPort.compidcurrent, "MODE2", int.Parse(CMB_fmode2.SelectedValue.ToString()));
-                    MainV2.comPort.setParam(MainV2.comPort.sysidcurrent, (byte)MainV2.comPort.compidcurrent, "MODE3", int.Parse(CMB_fmode3.SelectedValue.ToString()));
-                    MainV2.comPort.setParam(MainV2.comPort.sysidcurrent, (byte)MainV2.comPort.compidcurrent, "MODE4", int.Parse(CMB_fmode4.SelectedValue.ToString()));
-                    MainV2.comPort.setParam(MainV2.comPort.sysidcurrent, (byte)MainV2.comPort.compidcurrent, "MODE5", int.Parse(CMB_fmode5.SelectedValue.ToString()));
-                    MainV2.comPort.setParam(MainV2.comPort.sysidcurrent, (byte)MainV2.comPort.compidcurrent, "MODE6", int.Parse(CMB_fmode6.SelectedValue.ToString()));
-                }
-                else if (MainV2.comPort.MAV.param.ContainsKey("COM_FLTMODE1"))
-                {
-                    MainV2.comPort.setParam(MainV2.comPort.sysidcurrent, (byte)MainV2.comPort.compidcurrent, "COM_FLTMODE1", int.Parse(CMB_fmode1.SelectedValue.ToString()));
-                    MainV2.comPort.setParam(MainV2.comPort.sysidcurrent, (byte)MainV2.comPort.compidcurrent, "COM_FLTMODE2", int.Parse(CMB_fmode2.SelectedValue.ToString()));
-                    MainV2.comPort.setParam(MainV2.comPort.sysidcurrent, (byte)MainV2.comPort.compidcurrent, "COM_FLTMODE3", int.Parse(CMB_fmode3.SelectedValue.ToString()));
-                    MainV2.comPort.setParam(MainV2.comPort.sysidcurrent, (byte)MainV2.comPort.compidcurrent, "COM_FLTMODE4", int.Parse(CMB_fmode4.SelectedValue.ToString()));
-                    MainV2.comPort.setParam(MainV2.comPort.sysidcurrent, (byte)MainV2.comPort.compidcurrent, "COM_FLTMODE5", int.Parse(CMB_fmode5.SelectedValue.ToString()));
-                    MainV2.comPort.setParam(MainV2.comPort.sysidcurrent, (byte)MainV2.comPort.compidcurrent, "COM_FLTMODE6", int.Parse(CMB_fmode6.SelectedValue.ToString()));
-                }
-
-                if (MainV2.comPort.MAV.cs.firmware == Firmwares.ArduCopter2) // ac2
-                {
-                    // simple
-                    var value = (float)(CB_simple1.Checked ? (int)SimpleMode.Simple1 : 0) +
-                                (CB_simple2.Checked ? (int)SimpleMode.Simple2 : 0) +
-                                (CB_simple3.Checked ? (int)SimpleMode.Simple3 : 0)
-                                + (CB_simple4.Checked ? (int)SimpleMode.Simple4 : 0) +
-                                (CB_simple5.Checked ? (int)SimpleMode.Simple5 : 0) +
-                                (CB_simple6.Checked ? (int)SimpleMode.Simple6 : 0);
-                    if (MainV2.comPort.MAV.param.ContainsKey("SIMPLE"))
-                        MainV2.comPort.setParam(MainV2.comPort.sysidcurrent, (byte)MainV2.comPort.compidcurrent, "SIMPLE", value);
-
-                    // supersimple
-                    value = (float)(chk_ss1.Checked ? (int)SimpleMode.Simple1 : 0) +
-                            (chk_ss2.Checked ? (int)SimpleMode.Simple2 : 0) +
-                            (chk_ss3.Checked ? (int)SimpleMode.Simple3 : 0)
-                            + (chk_ss4.Checked ? (int)SimpleMode.Simple4 : 0) +
-                            (chk_ss5.Checked ? (int)SimpleMode.Simple5 : 0) +
-                            (chk_ss6.Checked ? (int)SimpleMode.Simple6 : 0);
-                    if (MainV2.comPort.MAV.param.ContainsKey("SUPER_SIMPLE"))
-                        MainV2.comPort.setParam(MainV2.comPort.sysidcurrent, (byte)MainV2.comPort.compidcurrent, "SUPER_SIMPLE", value);
+                    ParamWriteQueue.Write(param, value);
+                    return;
                 }
             }
-            catch
+        }
+
+        // SIMPLE and SUPER_SIMPLE (Copter) hold one bit per flight mode slot
+        private void simple_CheckedChanged(object sender, EventArgs e)
+        {
+            if (_loading || MainV2.comPort.MAV.cs.firmware != Firmwares.ArduCopter2)
+                return;
+
+            if (Array.IndexOf(new[] { CB_simple1, CB_simple2, CB_simple3, CB_simple4, CB_simple5, CB_simple6 },
+                    sender) >= 0)
+                WriteSimpleMask("SIMPLE", CB_simple1, CB_simple2, CB_simple3, CB_simple4, CB_simple5, CB_simple6);
+            else
+                WriteSimpleMask("SUPER_SIMPLE", chk_ss1, chk_ss2, chk_ss3, chk_ss4, chk_ss5, chk_ss6);
+        }
+
+        private static void WriteSimpleMask(string param, params CheckBox[] slots)
+        {
+            if (!MainV2.comPort.MAV.param.ContainsKey(param))
+                return;
+
+            var value = 0;
+            for (var i = 0; i < slots.Length; i++)
             {
-                CustomMessageBox.Show(Strings.ErrorSettingParameter, Strings.ERROR);
+                if (slots[i].Checked)
+                    value |= 1 << i;
             }
-            BUT_SaveModes.Text = "Complete";
+
+            ParamWriteQueue.Write(param, value);
         }
 
         private void updateDropDown(ComboBox ctl, string param)
@@ -464,6 +562,8 @@ namespace MissionPlanner.GCSViews.ConfigurationView
                     findandenableordisable("chk_ss" + number, false);
                 }
             }
+
+            WriteFlightMode((ComboBox)sender);
         }
 
         private void findandenableordisable(string ctl, bool enable)
@@ -474,6 +574,125 @@ namespace MissionPlanner.GCSViews.ConfigurationView
             {
                 items[0].Enabled = enable;
             }
+        }
+
+        private void SetupModeChannelSelector()
+        {
+            _modeChannelInitializing = true;
+
+            CMB_modeChannel.DisplayMember = "Value";
+            CMB_modeChannel.ValueMember = "Key";
+            CMB_modeChannel.DataSource = null;
+
+            var list = new System.Collections.Generic.List<System.Collections.Generic.KeyValuePair<int, string>>();
+            list.Add(new System.Collections.Generic.KeyValuePair<int, string>(0, "0 - Disabled"));
+            for (var i = 1; i <= 16; i++)
+            {
+                list.Add(new System.Collections.Generic.KeyValuePair<int, string>(i, i.ToString()));
+            }
+
+            CMB_modeChannel.DataSource = list;
+
+            var current = 0;
+            if (MainV2.comPort.MAV.param.ContainsKey("FLTMODE_CH"))
+                current = (int)MainV2.comPort.MAV.param["FLTMODE_CH"].Value;
+            else if (MainV2.comPort.MAV.param.ContainsKey("MODE_CH"))
+                current = (int)MainV2.comPort.MAV.param["MODE_CH"].Value;
+
+            if (current < 0) current = 0;
+            if (current > 16) current = 16;
+
+            CMB_modeChannel.SelectedValue = current;
+
+            _modeChannelInitializing = false;
+        }
+
+        private void CMB_modeChannel_SelectedIndexChanged(object sender, EventArgs e)
+        {
+            if (_modeChannelInitializing)
+                return;
+
+            var selected = (int)CMB_modeChannel.SelectedValue;
+
+            try
+            {
+                if (MainV2.comPort.MAV.param.ContainsKey("FLTMODE_CH"))
+                    MainV2.comPort.setParam(MainV2.comPort.sysidcurrent, (byte)MainV2.comPort.compidcurrent, "FLTMODE_CH", selected);
+                else if (MainV2.comPort.MAV.param.ContainsKey("MODE_CH"))
+                    MainV2.comPort.setParam(MainV2.comPort.sysidcurrent, (byte)MainV2.comPort.compidcurrent, "MODE_CH", selected);
+            }
+            catch
+            {
+                CustomMessageBox.Show(Strings.ErrorSettingParameter, Strings.ERROR);
+            }
+        }
+
+        private void LoadUserParams()
+        {
+            // Remove existing panel if present
+            if (_userParamsPanel != null)
+            {
+                _rcOptionsGroup.Controls.Remove(_userParamsPanel);
+                _userParamsPanel.Dispose();
+            }
+
+            // Create user params panel; the "RC Options" box is its title
+            _userParamsPanel = new TableLayoutPanel
+            {
+                ColumnCount = 2,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                Dock = DockStyle.Fill,
+                Margin = new Padding(0)
+            };
+            _userParamsPanel.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            _userParamsPanel.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+
+            // Add the panel to its box first, before adding child controls
+            _rcOptionsGroup.Controls.Add(_userParamsPanel);
+
+            // Add Modify button
+            var modifyButton = new MyButton { Text = "Modify", AutoSize = true };
+            modifyButton.Click += (o, e) =>
+            {
+                var opts = UserParamOptions.Aggregate((a, b) => a + "\r\n" + b);
+                InputBox.Show("Params", "Enter Param Names", ref opts, false, true);
+                UserParamOptions = opts.Split(new[] { ',', '\n', '\r' }, StringSplitOptions.RemoveEmptyEntries);
+                Settings.Instance["FlightModeUserParams"] = UserParamOptions.Aggregate((a, b) => a.Trim() + "," + b.Trim());
+                LoadUserParams();
+            };
+            _userParamsPanel.RowCount++;
+            _userParamsPanel.Controls.Add(modifyButton, 0, _userParamsPanel.RowCount - 1);
+            _userParamsPanel.SetColumnSpan(modifyButton, 2);
+
+            // Add each user param
+            foreach (var option in UserParamOptions)
+            {
+                if (!MainV2.comPort.MAV.param.ContainsKey(option))
+                    continue;
+
+                _userParamsPanel.RowCount++;
+                var label = new Label { Text = option, AutoSize = true, Anchor = AnchorStyles.Left };
+                _userParamsPanel.Controls.Add(label, 0, _userParamsPanel.RowCount - 1);
+
+                var options = ParameterMetaDataRepository.GetParameterOptionsInt(option, MainV2.comPort.MAV.cs.firmware.ToString());
+                if (options.Count == 0)
+                {
+                    double min = 0, max = 0;
+                    ParameterMetaDataRepository.GetParameterRange(option, ref min, ref max, MainV2.comPort.MAV.cs.firmware.ToString());
+                    var num = new MavlinkNumericUpDown();
+                    num.setup((float)min, (float)max, 1, 1, option, MainV2.comPort.MAV.param);
+                    _userParamsPanel.Controls.Add(num, 1, _userParamsPanel.RowCount - 1);
+                }
+                else
+                {
+                    var cmb = new MavlinkComboBox();
+                    _userParamsPanel.Controls.Add(cmb, 1, _userParamsPanel.RowCount - 1);
+                    cmb.setup(options, option, MainV2.comPort.MAV.param);
+                }
+            }
+
+            ThemeManager.ApplyThemeTo(_userParamsPanel);
         }
     }
 }

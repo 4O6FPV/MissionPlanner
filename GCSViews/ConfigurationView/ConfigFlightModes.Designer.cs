@@ -36,10 +36,7 @@
             this.CB_simple3 = new System.Windows.Forms.CheckBox();
             this.CB_simple2 = new System.Windows.Forms.CheckBox();
             this.CB_simple1 = new System.Windows.Forms.CheckBox();
-            this.label14 = new System.Windows.Forms.Label();
             this.LBL_flightmodepwm = new System.Windows.Forms.Label();
-            this.label13 = new System.Windows.Forms.Label();
-            this.lbl_currentmode = new System.Windows.Forms.Label();
             this.currentStateBindingSource = new System.Windows.Forms.BindingSource(this.components);
             this.label12 = new System.Windows.Forms.Label();
             this.label11 = new System.Windows.Forms.Label();
@@ -59,7 +56,6 @@
             this.CMB_fmode2 = new System.Windows.Forms.ComboBox();
             this.labelfm1 = new System.Windows.Forms.Label();
             this.CMB_fmode1 = new System.Windows.Forms.ComboBox();
-            this.BUT_SaveModes = new MissionPlanner.Controls.MyButton();
             this.chk_ss6 = new System.Windows.Forms.CheckBox();
             this.chk_ss5 = new System.Windows.Forms.CheckBox();
             this.chk_ss4 = new System.Windows.Forms.CheckBox();
@@ -67,6 +63,8 @@
             this.chk_ss2 = new System.Windows.Forms.CheckBox();
             this.chk_ss1 = new System.Windows.Forms.CheckBox();
             this.tableLayoutPanel1 = new System.Windows.Forms.TableLayoutPanel();
+            this.labelModeCh = new System.Windows.Forms.Label();
+            this.CMB_modeChannel = new System.Windows.Forms.ComboBox();
             this.linkLabel1_ss = new System.Windows.Forms.LinkLabel();
             ((System.ComponentModel.ISupportInitialize)(this.currentStateBindingSource)).BeginInit();
             this.tableLayoutPanel1.SuspendLayout();
@@ -108,26 +106,10 @@
             this.CB_simple1.Name = "CB_simple1";
             this.CB_simple1.UseVisualStyleBackColor = true;
             // 
-            // label14
-            // 
-            resources.ApplyResources(this.label14, "label14");
-            this.label14.Name = "label14";
-            // 
             // LBL_flightmodepwm
             // 
             resources.ApplyResources(this.LBL_flightmodepwm, "LBL_flightmodepwm");
             this.LBL_flightmodepwm.Name = "LBL_flightmodepwm";
-            // 
-            // label13
-            // 
-            resources.ApplyResources(this.label13, "label13");
-            this.label13.Name = "label13";
-            // 
-            // lbl_currentmode
-            // 
-            resources.ApplyResources(this.lbl_currentmode, "lbl_currentmode");
-            this.lbl_currentmode.DataBindings.Add(new System.Windows.Forms.Binding("Text", this.currentStateBindingSource, "mode", true));
-            this.lbl_currentmode.Name = "lbl_currentmode";
             // 
             // currentStateBindingSource
             // 
@@ -253,13 +235,6 @@
             this.CMB_fmode1.Name = "CMB_fmode1";
             this.CMB_fmode1.SelectedIndexChanged += new System.EventHandler(this.flightmode_SelectedIndexChanged);
             // 
-            // BUT_SaveModes
-            // 
-            resources.ApplyResources(this.BUT_SaveModes, "BUT_SaveModes");
-            this.BUT_SaveModes.Name = "BUT_SaveModes";
-            this.BUT_SaveModes.UseVisualStyleBackColor = true;
-            this.BUT_SaveModes.Click += new System.EventHandler(this.BUT_SaveModes_Click);
-            // 
             // chk_ss6
             // 
             resources.ApplyResources(this.chk_ss6, "chk_ss6");
@@ -298,40 +273,54 @@
             // 
             // tableLayoutPanel1
             // 
-            this.tableLayoutPanel1.Controls.Add(this.labelfm1, 0, 0);
-            this.tableLayoutPanel1.Controls.Add(this.chk_ss6, 3, 5);
-            this.tableLayoutPanel1.Controls.Add(this.CMB_fmode1, 1, 0);
-            this.tableLayoutPanel1.Controls.Add(this.chk_ss5, 3, 4);
-            this.tableLayoutPanel1.Controls.Add(this.label11, 4, 5);
-            this.tableLayoutPanel1.Controls.Add(this.chk_ss4, 3, 3);
-            this.tableLayoutPanel1.Controls.Add(this.label10, 4, 4);
-            this.tableLayoutPanel1.Controls.Add(this.chk_ss1, 3, 0);
-            this.tableLayoutPanel1.Controls.Add(this.label9, 4, 3);
-            this.tableLayoutPanel1.Controls.Add(this.chk_ss3, 3, 2);
-            this.tableLayoutPanel1.Controls.Add(this.label8, 4, 2);
-            this.tableLayoutPanel1.Controls.Add(this.label12, 4, 0);
-            this.tableLayoutPanel1.Controls.Add(this.label7, 4, 1);
-            this.tableLayoutPanel1.Controls.Add(this.chk_ss2, 3, 1);
-            this.tableLayoutPanel1.Controls.Add(this.CB_simple5, 2, 4);
-            this.tableLayoutPanel1.Controls.Add(this.labelfm2, 0, 1);
-            this.tableLayoutPanel1.Controls.Add(this.CB_simple4, 2, 3);
-            this.tableLayoutPanel1.Controls.Add(this.CMB_fmode2, 1, 1);
-            this.tableLayoutPanel1.Controls.Add(this.CB_simple3, 2, 2);
-            this.tableLayoutPanel1.Controls.Add(this.CB_simple2, 2, 1);
-            this.tableLayoutPanel1.Controls.Add(this.labelfm3, 0, 2);
-            this.tableLayoutPanel1.Controls.Add(this.labelfm4, 0, 3);
-            this.tableLayoutPanel1.Controls.Add(this.labelfm5, 0, 4);
-            this.tableLayoutPanel1.Controls.Add(this.labelfm6, 0, 5);
-            this.tableLayoutPanel1.Controls.Add(this.CMB_fmode3, 1, 2);
-            this.tableLayoutPanel1.Controls.Add(this.CMB_fmode4, 1, 3);
-            this.tableLayoutPanel1.Controls.Add(this.CMB_fmode5, 1, 4);
-            this.tableLayoutPanel1.Controls.Add(this.CMB_fmode6, 1, 5);
-            this.tableLayoutPanel1.Controls.Add(this.BUT_SaveModes, 1, 6);
-            this.tableLayoutPanel1.Controls.Add(this.CB_simple1, 2, 0);
-            this.tableLayoutPanel1.Controls.Add(this.CB_simple6, 2, 5);
-            this.tableLayoutPanel1.Controls.Add(this.linkLabel1_ss, 3, 6);
+            this.tableLayoutPanel1.Controls.Add(this.labelModeCh, 0, 0);
+            this.tableLayoutPanel1.Controls.Add(this.CMB_modeChannel, 1, 0);
+            this.tableLayoutPanel1.Controls.Add(this.labelfm1, 0, 1);
+            this.tableLayoutPanel1.Controls.Add(this.chk_ss6, 3, 6);
+            this.tableLayoutPanel1.Controls.Add(this.CMB_fmode1, 1, 1);
+            this.tableLayoutPanel1.Controls.Add(this.chk_ss5, 3, 5);
+            this.tableLayoutPanel1.Controls.Add(this.label11, 4, 6);
+            this.tableLayoutPanel1.Controls.Add(this.chk_ss4, 3, 4);
+            this.tableLayoutPanel1.Controls.Add(this.label10, 4, 5);
+            this.tableLayoutPanel1.Controls.Add(this.chk_ss1, 3, 1);
+            this.tableLayoutPanel1.Controls.Add(this.label9, 4, 4);
+            this.tableLayoutPanel1.Controls.Add(this.chk_ss3, 3, 3);
+            this.tableLayoutPanel1.Controls.Add(this.label8, 4, 3);
+            this.tableLayoutPanel1.Controls.Add(this.label12, 4, 1);
+            this.tableLayoutPanel1.Controls.Add(this.label7, 4, 2);
+            this.tableLayoutPanel1.Controls.Add(this.chk_ss2, 3, 2);
+            this.tableLayoutPanel1.Controls.Add(this.CB_simple5, 2, 5);
+            this.tableLayoutPanel1.Controls.Add(this.labelfm2, 0, 2);
+            this.tableLayoutPanel1.Controls.Add(this.CB_simple4, 2, 4);
+            this.tableLayoutPanel1.Controls.Add(this.CMB_fmode2, 1, 2);
+            this.tableLayoutPanel1.Controls.Add(this.CB_simple3, 2, 3);
+            this.tableLayoutPanel1.Controls.Add(this.CB_simple2, 2, 2);
+            this.tableLayoutPanel1.Controls.Add(this.labelfm3, 0, 3);
+            this.tableLayoutPanel1.Controls.Add(this.labelfm4, 0, 4);
+            this.tableLayoutPanel1.Controls.Add(this.labelfm5, 0, 5);
+            this.tableLayoutPanel1.Controls.Add(this.labelfm6, 0, 6);
+            this.tableLayoutPanel1.Controls.Add(this.CMB_fmode3, 1, 3);
+            this.tableLayoutPanel1.Controls.Add(this.CMB_fmode4, 1, 4);
+            this.tableLayoutPanel1.Controls.Add(this.CMB_fmode5, 1, 5);
+            this.tableLayoutPanel1.Controls.Add(this.CMB_fmode6, 1, 6);
+            this.tableLayoutPanel1.Controls.Add(this.CB_simple1, 2, 1);
+            this.tableLayoutPanel1.Controls.Add(this.CB_simple6, 2, 6);
+            this.tableLayoutPanel1.Controls.Add(this.linkLabel1_ss, 3, 7);
             resources.ApplyResources(this.tableLayoutPanel1, "tableLayoutPanel1");
             this.tableLayoutPanel1.Name = "tableLayoutPanel1";
+            // 
+            // labelModeCh
+            // 
+            resources.ApplyResources(this.labelModeCh, "labelModeCh");
+            this.labelModeCh.Name = "labelModeCh";
+            // 
+            // CMB_modeChannel
+            // 
+            resources.ApplyResources(this.CMB_modeChannel, "CMB_modeChannel");
+            this.CMB_modeChannel.DropDownStyle = System.Windows.Forms.ComboBoxStyle.DropDownList;
+            this.CMB_modeChannel.FormattingEnabled = true;
+            this.CMB_modeChannel.Name = "CMB_modeChannel";
+            this.CMB_modeChannel.SelectedIndexChanged += new System.EventHandler(this.CMB_modeChannel_SelectedIndexChanged);
             // 
             // linkLabel1_ss
             // 
@@ -343,17 +332,12 @@
             // ConfigFlightModes
             // 
             this.Controls.Add(this.tableLayoutPanel1);
-            this.Controls.Add(this.label14);
-            this.Controls.Add(this.LBL_flightmodepwm);
-            this.Controls.Add(this.label13);
-            this.Controls.Add(this.lbl_currentmode);
             this.Name = "ConfigFlightModes";
             resources.ApplyResources(this, "$this");
             ((System.ComponentModel.ISupportInitialize)(this.currentStateBindingSource)).EndInit();
             this.tableLayoutPanel1.ResumeLayout(false);
             this.tableLayoutPanel1.PerformLayout();
             this.ResumeLayout(false);
-            this.PerformLayout();
 
         }
 
@@ -365,10 +349,7 @@
         private System.Windows.Forms.CheckBox CB_simple3;
         private System.Windows.Forms.CheckBox CB_simple2;
         private System.Windows.Forms.CheckBox CB_simple1;
-        private System.Windows.Forms.Label label14;
         private System.Windows.Forms.Label LBL_flightmodepwm;
-        private System.Windows.Forms.Label label13;
-        private System.Windows.Forms.Label lbl_currentmode;
         private System.Windows.Forms.Label label12;
         private System.Windows.Forms.Label label11;
         private System.Windows.Forms.Label label10;
@@ -387,7 +368,6 @@
         private System.Windows.Forms.ComboBox CMB_fmode2;
         private System.Windows.Forms.Label labelfm1;
         private System.Windows.Forms.ComboBox CMB_fmode1;
-        private Controls.MyButton BUT_SaveModes;
         private System.Windows.Forms.BindingSource currentStateBindingSource;
         private System.Windows.Forms.CheckBox chk_ss6;
         private System.Windows.Forms.CheckBox chk_ss5;
@@ -397,5 +377,7 @@
         private System.Windows.Forms.CheckBox chk_ss1;
         private System.Windows.Forms.TableLayoutPanel tableLayoutPanel1;
         private System.Windows.Forms.LinkLabel linkLabel1_ss;
+        private System.Windows.Forms.Label labelModeCh;
+        private System.Windows.Forms.ComboBox CMB_modeChannel;
     }
 }

@@ -46,5 +46,6 @@ docs/
 obj2/
 obj3/
 
-/.claude/settings.local.json
+/.claude
+Msi/drivers.wxs
 /CLAUDE.md
