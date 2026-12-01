@@ -1361,13 +1361,13 @@
     <value>NoControl</value>
   </data>
   <data name="BUT_verifyheight.Location" type="System.Drawing.Point, System.Drawing">
-    <value>664, 8</value>
+    <value>1061, 9</value>
   </data>
   <data name="BUT_verifyheight.Size" type="System.Drawing.Size, System.Drawing">
     <value>105, 23</value>
   </data>
   <data name="BUT_verifyheight.TabIndex" type="System.Int32, mscorlib">
-    <value>57</value>
+    <value>60</value>
   </data>
   <data name="BUT_verifyheight.Text" xml:space="preserve">
     <value>Verify WP Height</value>
@@ -1385,7 +1385,7 @@
     <value>panelWaypoints</value>
   </data>
   <data name="&gt;&gt;BUT_verifyheight.ZOrder" xml:space="preserve">
-    <value>15</value>
+    <value>19</value>
   </data>
   <data name="panelWaypoints.Dock" type="System.Windows.Forms.DockStyle, System.Windows.Forms">
     <value>Bottom</value>
