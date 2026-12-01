@@ -258,7 +258,17 @@ namespace MissionPlanner.GCSViews.ConfigurationView
                 }
                 else
                 {
-                    MainV2.comPort.setParam(MainV2.comPort.sysidcurrent, (byte)MainV2.comPort.compidcurrent, cap, float.Parse(TXT_battcapacity.Text));
+                    var capacity = DecimalInput.Parse(TXT_battcapacity.Text);
+                    // "5.000" meant as 5000 mAh reads as 5
+                    if (DecimalInput.LooksLikeThousands(TXT_battcapacity.Text) &&
+                        CustomMessageBox.Show(string.Format(Strings.BatteryCapacityAsDecimal, TXT_battcapacity.Text.Trim(), capacity),
+                            Strings.Warning, MessageBoxButtons.YesNo) == (int)DialogResult.No)
+                    {
+                        TXT_battcapacity.Text = MainV2.comPort.MAV.param[cap].ToString();
+                        return;
+                    }
+
+                    MainV2.comPort.setParam(MainV2.comPort.sysidcurrent, (byte)MainV2.comPort.compidcurrent, cap, capacity);
                 }
             }
             catch
@@ -339,7 +349,7 @@ namespace MissionPlanner.GCSViews.ConfigurationView
 
         private void TXT_measuredvoltage_Validating(object sender, CancelEventArgs e)
         {
-            e.Cancel = !float.TryParse(TXT_measuredvoltage.Text, out _);
+            e.Cancel = !DecimalInput.TryParse(TXT_measuredvoltage.Text, out _);
         }
 
         private bool HasParam(string name)
@@ -379,9 +389,9 @@ namespace MissionPlanner.GCSViews.ConfigurationView
 
             try
             {
-                var measuredvoltage = float.Parse(TXT_measuredvoltage.Text);
-                var voltage = float.Parse(TXT_voltage.Text);
-                var divider = float.Parse(TXT_divider_VOLT_MULT.Text);
+                var measuredvoltage = DecimalInput.Parse(TXT_measuredvoltage.Text);
+                var voltage = DecimalInput.Parse(TXT_voltage.Text);
+                var divider = DecimalInput.Parse(TXT_divider_VOLT_MULT.Text);
                 if (voltage == 0)
                     return;
                 var new_divider = (measuredvoltage * divider) / voltage;
@@ -396,9 +406,9 @@ namespace MissionPlanner.GCSViews.ConfigurationView
             try
             {
                 if (_prefix == "BATT")
-                    MainV2.comPort.setParam(new[] { "VOLT_DIVIDER", P("VOLT_MULT") }, float.Parse(TXT_divider_VOLT_MULT.Text));
+                    MainV2.comPort.setParam(new[] { "VOLT_DIVIDER", P("VOLT_MULT") }, DecimalInput.Parse(TXT_divider_VOLT_MULT.Text));
                 else
-                    MainV2.comPort.setParam(new[] { P("VOLT_MULT") }, float.Parse(TXT_divider_VOLT_MULT.Text));
+                    MainV2.comPort.setParam(new[] { P("VOLT_MULT") }, DecimalInput.Parse(TXT_divider_VOLT_MULT.Text));
             }
             catch
             {
@@ -413,7 +423,7 @@ namespace MissionPlanner.GCSViews.ConfigurationView
 
         private void TXT_divider_Validating(object sender, CancelEventArgs e)
         {
-            e.Cancel = !float.TryParse(TXT_divider_VOLT_MULT.Text, out _);
+            e.Cancel = !DecimalInput.TryParse(TXT_divider_VOLT_MULT.Text, out _);
         }
 
         private void TXT_divider_Validated(object sender, EventArgs e)
@@ -423,9 +433,9 @@ namespace MissionPlanner.GCSViews.ConfigurationView
             try
             {
                 if (_prefix == "BATT")
-                    MainV2.comPort.setParam(new[] { "VOLT_DIVIDER", P("VOLT_MULT") }, float.Parse(TXT_divider_VOLT_MULT.Text));
+                    MainV2.comPort.setParam(new[] { "VOLT_DIVIDER", P("VOLT_MULT") }, DecimalInput.Parse(TXT_divider_VOLT_MULT.Text));
                 else
-                    MainV2.comPort.setParam(new[] { P("VOLT_MULT") }, float.Parse(TXT_divider_VOLT_MULT.Text));
+                    MainV2.comPort.setParam(new[] { P("VOLT_MULT") }, DecimalInput.Parse(TXT_divider_VOLT_MULT.Text));
             }
             catch
             {
@@ -440,7 +450,7 @@ namespace MissionPlanner.GCSViews.ConfigurationView
 
         private void TXT_ampspervolt_Validating(object sender, CancelEventArgs e)
         {
-            e.Cancel = !float.TryParse(TXT_AMP_PERVLT.Text, out _);
+            e.Cancel = !DecimalInput.TryParse(TXT_AMP_PERVLT.Text, out _);
         }
 
         private void TXT_ampspervolt_Validated(object sender, EventArgs e)
@@ -450,9 +460,9 @@ namespace MissionPlanner.GCSViews.ConfigurationView
             try
             {
                 if (_prefix == "BATT")
-                    MainV2.comPort.setParam(new[] { "AMP_PER_VOLT", P("AMP_PERVOLT"), P("AMP_PERVLT") }, float.Parse(TXT_AMP_PERVLT.Text));
+                    MainV2.comPort.setParam(new[] { "AMP_PER_VOLT", P("AMP_PERVOLT"), P("AMP_PERVLT") }, DecimalInput.Parse(TXT_AMP_PERVLT.Text));
                 else
-                    MainV2.comPort.setParam(new[] { P("AMP_PERVOL") }, float.Parse(TXT_AMP_PERVLT.Text));
+                    MainV2.comPort.setParam(new[] { P("AMP_PERVOL") }, DecimalInput.Parse(TXT_AMP_PERVLT.Text));
             }
             catch
             {
@@ -738,9 +748,9 @@ namespace MissionPlanner.GCSViews.ConfigurationView
 
             try
             {
-                var measuredcurrent = float.Parse(txt_meascurrent.Text);
-                var current = float.Parse(txt_current.Text);
-                var divider = float.Parse(TXT_AMP_PERVLT.Text);
+                var measuredcurrent = DecimalInput.Parse(txt_meascurrent.Text);
+                var current = DecimalInput.Parse(txt_current.Text);
+                var divider = DecimalInput.Parse(TXT_AMP_PERVLT.Text);
                 if (current == 0)
                     return;
                 var new_divider = (measuredcurrent * divider) / current;
@@ -755,9 +765,9 @@ namespace MissionPlanner.GCSViews.ConfigurationView
             try
             {
                 if (_prefix == "BATT")
-                    MainV2.comPort.setParam(new[] { "AMP_PER_VOLT", P("AMP_PERVOLT"), P("AMP_PERVLT") }, float.Parse(TXT_AMP_PERVLT.Text));
+                    MainV2.comPort.setParam(new[] { "AMP_PER_VOLT", P("AMP_PERVOLT"), P("AMP_PERVLT") }, DecimalInput.Parse(TXT_AMP_PERVLT.Text));
                 else
-                    MainV2.comPort.setParam(new[] { P("AMP_PERVOL") }, float.Parse(TXT_AMP_PERVLT.Text));
+                    MainV2.comPort.setParam(new[] { P("AMP_PERVOL") }, DecimalInput.Parse(TXT_AMP_PERVLT.Text));
             }
             catch
             {
@@ -772,7 +782,7 @@ namespace MissionPlanner.GCSViews.ConfigurationView
         private void CalibrateCurrentMultiplier()
         {
             float measured, reported;
-            if (!float.TryParse(txt_meascurrent.Text, out measured) || !float.TryParse(txt_current.Text, out reported))
+            if (!DecimalInput.TryParse(txt_meascurrent.Text, out measured) || !DecimalInput.TryParse(txt_current.Text, out reported))
             {
                 CustomMessageBox.Show(Strings.InvalidNumberEntered, Strings.ERROR);
                 return;
