@@ -15,6 +15,8 @@ Native Windows title bars now follow the application theme rather than always be
 ## New Application Icon, Splash, and Tab Icons
 A new app icon (Titan Dynamics branding), redesigned splash screen, and a fresh icon set for the main top-level tabs in both dark and light variants.
 
+This build carries Double C Aerial Services branding: its logo in the top bar and on the splash screen, and its mark as the application icon.
+
 ## Plane & Copter Default Icons
 Tornado and Proton aircraft are the default rendered icons for plane and copter vehicle classes. Users can also drop in a custom aircraft icon image to override per-vehicle defaults entirely.
 

@@ -1161,8 +1161,9 @@ namespace MissionPlanner
             var logoImage = ThemeManager.IsDarkTheme
                 ? Properties.Resources.TD_MP
                 : Properties.Resources.TD_MP_light;
-            MenuArduPilot.Image = new Bitmap(logoImage, (int)(200), 31);
-            MenuArduPilot.Width = MenuArduPilot.Image.Width;
+            // the logo image is made at the size it is shown, so it needs no scaling here
+            MenuArduPilot.Image = new Bitmap(logoImage);
+            MenuArduPilot.Size = new Size(MenuArduPilot.Image.Width + 12, MainMenu.Height);
 
 #if !LIB
             // the NTRIP light sits between the logo and the connection controls
