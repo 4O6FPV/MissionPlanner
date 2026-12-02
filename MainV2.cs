@@ -1164,6 +1164,11 @@ namespace MissionPlanner
             MenuArduPilot.Image = new Bitmap(logoImage, (int)(200), 31);
             MenuArduPilot.Width = MenuArduPilot.Image.Width;
 
+#if !LIB
+            // the NTRIP light sits between the logo and the connection controls
+            global::MissionPlanner.Controls.NtripMenuButton.Attach(MainMenu, MenuArduPilot, MenuHelp);
+#endif
+
             Application.DoEvents();
 
             Comports.Add(comPort);

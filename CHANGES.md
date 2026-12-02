@@ -166,6 +166,20 @@ ELRS airport support added.
 
 ---
 
+# Built-In NTRIP
+
+An **NTRIP** button in the top bar connects to a caster and sends its RTCM corrections to every connected vehicle, without opening the RTK/GPS Inject page.
+
+- **Status light** on the button: red when not connected, yellow while connecting, reconnecting or waiting for data, green while corrections arrive. The tooltip and the NTRIP window say what it is waiting for or why it stopped
+- **Presets** for caster logins (address, port, mount point, username or email, password), with new, copy, rename and delete
+- **Mount point search** lists what the caster offers, nearest to the vehicle first
+- **Connect on start**, and it reconnects by itself when the internet drops
+- The vehicle's position goes to the caster once the GPS has a 3D fix, which network (VRS) mount points need before they send anything
+- Only whole RTCM 3 messages with a good checksum reach the vehicle; NTRIP version 2 chunked streams are handled, and messages too long for MAVLink are counted and left out
+- It stops with a plain message when the caster refuses the login or does not have the mount point, and gives way when RTK/GPS Inject is sending corrections
+
+---
+
 # Mode Selector & Vehicle State Toolbar
 
 ## Top-Bar Mode Selector
